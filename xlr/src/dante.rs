@@ -1,5 +1,6 @@
 //! Dante backend: discovery plus a full read of every device.
 
+use crate::ui::Palette;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, net::Ipv4Addr, time::Duration};
 use xlr_dante::{
@@ -160,113 +161,173 @@ impl DanteStatus {
         self.error.is_some() || self.devices.iter().any(|device| device.error.is_some())
     }
 
+    #[cfg(test)]
     pub fn render(&self) -> String {
+        self.render_styled(Palette::plain())
+    }
+
+    pub fn render_styled(&self, ui: Palette) -> String {
         let mut out = String::new();
         let devices = &self.devices;
         if let Some(error) = &self.error {
-            let _ = writeln!(out, "Dante discovery failed: {error}");
-        } else if devices.is_empty() {
-            let _ = writeln!(out, "No Dante devices found via {}.", self.interface);
-        }
-        // One set of columns for every device, so labels and arrows line up.
-        let channel_names = devices.iter().flat_map(|device| {
-            let tx = device.transmitters.iter().map(|tx| tx.name.len());
-            let rx = device
-                .receivers
-                .iter()
-                .map(|rx| rx.name.as_deref().map_or(0, str::len));
-            tx.chain(rx)
-        });
-        let name_width = channel_names.max().unwrap_or(0);
-        let tag_width = devices
-            .iter()
-            .flat_map(|device| device.receivers.iter().map(|rx| tags(&rx.names).len()))
-            .max()
-            .unwrap_or(0);
-        for device in devices {
-            let product = device.product.as_deref().unwrap_or("unknown product");
-            let host = device
-                .host
-                .as_ref()
-                .map_or_else(String::new, |host| format!(", on {host}"));
             let _ = writeln!(
                 out,
-                "{}  ({product}, {}{host})",
-                device.name, device.address
+                "{}",
+                ui.bold_red(&format!("Dante discovery failed: {error}"))
+            );
+            return out;
+        }
+        if devices.is_empty() {
+            let _ = writeln!(
+                out,
+                "{}",
+                ui.dim(&format!("No Dante devices found via {}.", self.interface))
+            );
+            return out;
+        }
+
+        // Pre-plan rows per device so channel numbers/ranges, names, and tags
+        // align cleanly across every device on the network.
+        let planned: Vec<(&Device, Vec<TxRow>, Vec<RxRow>)> = devices
+            .iter()
+            .map(|device| {
+                (
+                    device,
+                    plan_tx_rows(&device.transmitters),
+                    plan_rx_rows(&device.receivers),
+                )
+            })
+            .collect();
+
+        let chan_width = planned
+            .iter()
+            .flat_map(|(_, txs, rxs)| {
+                txs.iter()
+                    .map(|row| row.chan_label.chars().count())
+                    .chain(rxs.iter().map(|row| row.chan_label.chars().count()))
+            })
+            .max()
+            .unwrap_or(1)
+            .max(2);
+        let name_width = planned
+            .iter()
+            .flat_map(|(_, txs, rxs)| {
+                txs.iter()
+                    .filter(|row| !row.collapsed)
+                    .map(|row| row.label.chars().count())
+                    .chain(
+                        rxs.iter()
+                            .filter(|row| !row.collapsed)
+                            .map(|row| row.label.chars().count()),
+                    )
+            })
+            .max()
+            .unwrap_or(0);
+        let rx_tag_width = planned
+            .iter()
+            .flat_map(|(_, _, rxs)| rxs.iter().map(|row| tag_width(&row.names)))
+            .max()
+            .unwrap_or(0);
+
+        for (device, txs, rxs) in planned {
+            let mut meta = Vec::new();
+            meta.push(
+                device
+                    .product
+                    .as_deref()
+                    .unwrap_or("unknown product")
+                    .to_owned(),
+            );
+            meta.push(device.address.clone());
+            if let Some(host) = &device.host {
+                meta.push(format!("on {host}"));
+            }
+            let _ = writeln!(
+                out,
+                "{}  {}",
+                ui.bold(&device.name),
+                ui.dim(&meta.join(" · "))
             );
             if let Some(error) = &device.error {
-                let _ = writeln!(out, "  error: {error}");
+                let _ = writeln!(out, "  {}", ui.bold_red(&format!("✗ error: {error}")));
             }
-            let transmitters = &device.transmitters;
-            let mut index = 0;
-            while index < transmitters.len() {
-                // Collapse runs like "Channel 1" … "Channel 8" on tx 1–8.
-                let mut run = 0;
-                if let Some((prefix, _)) = numbered(&transmitters[index]) {
-                    while let Some(tx) = transmitters.get(index + run) {
-                        let follows =
-                            run == 0 || tx.channel == transmitters[index + run - 1].channel + 1;
-                        if !(follows
-                            && tx.names.is_empty()
-                            && numbered(tx).is_some_and(|(p, _)| p == prefix))
-                        {
-                            break;
-                        }
-                        run += 1;
-                    }
-                    if run >= 3 {
-                        let (first, last) = (
-                            transmitters[index].channel,
-                            transmitters[index + run - 1].channel,
-                        );
-                        let _ = writeln!(out, "  tx {first}–{last}  {prefix}{first}–{last}");
-                        index += run;
-                        continue;
-                    }
+            for row in txs {
+                let chan_pad =
+                    " ".repeat(chan_width.saturating_sub(row.chan_label.chars().count()));
+                if row.collapsed {
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}",
+                        ui.dim(&format!("tx {chan_pad}{}", row.chan_label)),
+                        ui.dim(&row.label)
+                    );
+                } else if row.names.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}",
+                        ui.dim(&format!("tx {chan_pad}{}", row.chan_label)),
+                        row.label
+                    );
+                } else {
+                    let (tag_str, _) = ui.tags(&row.names);
+                    let name_pad = " ".repeat(name_width.saturating_sub(row.label.chars().count()));
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}{}  {tag_str}",
+                        ui.dim(&format!("tx {chan_pad}{}", row.chan_label)),
+                        row.label,
+                        name_pad
+                    );
                 }
-                let tx = &transmitters[index];
-                let line = format!(
-                    "  tx {:>3}  {:<name_width$}{}",
-                    tx.channel,
-                    tx.name,
-                    tags(&tx.names)
-                );
-                let _ = writeln!(out, "{}", line.trim_end());
-                index += 1;
             }
-            let receivers = &device.receivers;
-            let mut index = 0;
-            while index < receivers.len() {
-                // Collapse runs of unnamed, unsubscribed receivers.
-                let idle = |rx: &Receiver| rx.source.is_none() && rx.names.is_empty();
-                let run = receivers[index..].iter().take_while(|rx| idle(rx)).count();
-                if run >= 2 {
-                    let (first, last) = (&receivers[index], &receivers[index + run - 1]);
-                    let _ = writeln!(out, "  rx {}–{}  unsubscribed", first.channel, last.channel);
-                    index += run;
+            for row in rxs {
+                let chan_pad =
+                    " ".repeat(chan_width.saturating_sub(row.chan_label.chars().count()));
+                if row.collapsed {
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}",
+                        ui.dim(&format!("rx {chan_pad}{}", row.chan_label)),
+                        ui.dim(&row.label)
+                    );
                     continue;
                 }
-                let rx = &receivers[index];
-                let source = match &rx.source {
-                    Some(source) if source.local => {
-                        format!("{} (local to {})", source.channel, source.device)
-                    }
-                    Some(source) => format!(
-                        "{}@{}{}",
-                        source.channel,
-                        source.device,
-                        tags(&source.names)
+                let name_pad = " ".repeat(name_width.saturating_sub(row.label.chars().count()));
+                let (tag_str, t_width) = ui.tags(&row.names);
+                let tag_col = if rx_tag_width > 0 {
+                    format!("  {}", Palette::pad_right(&tag_str, t_width, rx_tag_width))
+                } else {
+                    String::new()
+                };
+                let arrow_and_source = match &row.source {
+                    Some(source) if source.local => format!(
+                        "{} {}",
+                        ui.dim("←"),
+                        ui.dim(&format!("{} (local)", source.channel))
                     ),
-                    None => "-".to_owned(),
+                    Some(source) => {
+                        let (src_tags, _) = ui.tags(&source.names);
+                        let src_suffix = if src_tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  {src_tags}")
+                        };
+                        format!(
+                            "{} {}{}{src_suffix}",
+                            ui.cyan("←"),
+                            source.channel,
+                            ui.dim(&format!("@{}", source.device))
+                        )
+                    }
+                    None => format!("{} {}", ui.dim("←"), ui.dim("—")),
                 };
                 let _ = writeln!(
                     out,
-                    "  rx {:>3}  {:<name_width$}{:<tag_width$}  <- {source}",
-                    rx.channel,
-                    rx.name.as_deref().unwrap_or(""),
-                    tags(&rx.names),
+                    "  {}  {}{}{tag_col}  {arrow_and_source}",
+                    ui.dim(&format!("rx {chan_pad}{}", row.chan_label)),
+                    row.label,
+                    name_pad,
                 );
-                index += 1;
             }
             out.push('\n');
         }
@@ -274,12 +335,99 @@ impl DanteStatus {
     }
 }
 
-/// Renders names as `  [a, b]`, or nothing.
-pub fn tags(names: &[String]) -> String {
+struct TxRow {
+    chan_label: String,
+    label: String,
+    names: Vec<String>,
+    collapsed: bool,
+}
+
+struct RxRow {
+    chan_label: String,
+    label: String,
+    names: Vec<String>,
+    source: Option<Source>,
+    collapsed: bool,
+}
+
+fn plan_tx_rows(transmitters: &[Transmitter]) -> Vec<TxRow> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < transmitters.len() {
+        let mut run = 0;
+        if let Some((prefix, _)) = numbered(&transmitters[index]) {
+            while let Some(tx) = transmitters.get(index + run) {
+                let follows = run == 0 || tx.channel == transmitters[index + run - 1].channel + 1;
+                if !(follows
+                    && tx.names.is_empty()
+                    && numbered(tx).is_some_and(|(p, _)| p == prefix))
+                {
+                    break;
+                }
+                run += 1;
+            }
+            if run >= 3 {
+                let first = transmitters[index].channel;
+                let last = transmitters[index + run - 1].channel;
+                rows.push(TxRow {
+                    chan_label: format!("{first}–{last}"),
+                    label: format!("{prefix}{first}–{last}"),
+                    names: Vec::new(),
+                    collapsed: true,
+                });
+                index += run;
+                continue;
+            }
+        }
+        let tx = &transmitters[index];
+        rows.push(TxRow {
+            chan_label: tx.channel.to_string(),
+            label: tx.name.clone(),
+            names: tx.names.clone(),
+            collapsed: false,
+        });
+        index += 1;
+    }
+    rows
+}
+
+fn plan_rx_rows(receivers: &[Receiver]) -> Vec<RxRow> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < receivers.len() {
+        let idle = |rx: &Receiver| rx.source.is_none() && rx.names.is_empty();
+        let run = receivers[index..].iter().take_while(|rx| idle(rx)).count();
+        if run >= 2 {
+            let first = receivers[index].channel;
+            let last = receivers[index + run - 1].channel;
+            rows.push(RxRow {
+                chan_label: format!("{first}–{last}"),
+                label: "unsubscribed".to_owned(),
+                names: Vec::new(),
+                source: None,
+                collapsed: true,
+            });
+            index += run;
+            continue;
+        }
+        let rx = &receivers[index];
+        rows.push(RxRow {
+            chan_label: rx.channel.to_string(),
+            label: rx.name.clone().unwrap_or_default(),
+            names: rx.names.clone(),
+            source: rx.source.clone(),
+            collapsed: false,
+        });
+        index += 1;
+    }
+    rows
+}
+
+fn tag_width(names: &[String]) -> usize {
     if names.is_empty() {
-        String::new()
+        0
     } else {
-        format!("  [{}]", names.join(", "))
+        names.iter().map(|n| n.chars().count()).sum::<usize>() + (names.len() - 1) * 2 + 2
     }
 }
 
@@ -346,7 +494,7 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            out.contains("(unknown product, 10.0.0.2:4440, on desk)"),
+            out.contains("unknown product · 10.0.0.2:4440 · on desk"),
             "{out}"
         );
         assert!(out.contains("tx 1–3  Out 1–3"), "{out}");
@@ -375,7 +523,7 @@ mod tests {
         );
         assert!(out.contains("rx 2–4  unsubscribed"), "{out}");
         assert!(
-            out.contains("<- A@mixer") && out.contains("<- B@mixer"),
+            out.contains("← A@mixer") && out.contains("← B@mixer"),
             "{out}"
         );
     }

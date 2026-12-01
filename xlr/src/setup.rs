@@ -6,9 +6,10 @@ use crate::{
     dante::{self, DanteStatus},
     focusrite::{self, FocusriteStatus},
     pipewire::{self, PipewireStatus},
+    ui::{Palette, StatusKind},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 #[derive(Deserialize, Serialize)]
 pub struct Setup {
@@ -178,6 +179,12 @@ pub struct NameCheck {
     pub address: String,
     /// `found`, `missing`, or `unverified` (its device could not be read).
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbid: Vec<String>,
 }
 
 pub fn check_names(config: &Config, setup: &Setup) -> Vec<NameCheck> {
@@ -195,11 +202,69 @@ pub fn check_names(config: &Config, setup: &Setup) -> Vec<NameCheck> {
             } else {
                 "missing"
             };
+            let item = config.items.get(name);
             NameCheck {
                 name: name.clone(),
                 address: text,
                 state,
+                note: item.and_then(|item| item.note.clone()),
+                locked: item.is_some_and(|item| item.locked),
+                forbid: item.map_or_else(Vec::new, |item| item.forbid.clone()),
             }
         })
         .collect()
+}
+
+pub fn render_names(checks: &[NameCheck], config: &Config, ui: Palette) -> String {
+    if checks.is_empty() {
+        return format!(
+            "{}\n",
+            ui.dim(&format!(
+                "No names defined. Add a [names] table to {}; see `xlr names --help`.",
+                config.path.as_deref().map_or_else(
+                    || "~/.config/xlr/xlr.toml".to_owned(),
+                    |path| path.display().to_string()
+                )
+            ))
+        );
+    }
+    let name_width = checks
+        .iter()
+        .map(|check| check.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for check in checks {
+        let badge = match check.state {
+            "found" => ui.status_badge(StatusKind::Ok, "found", 12),
+            "missing" => ui.status_badge(StatusKind::Err, "missing", 12),
+            _ => ui.status_badge(StatusKind::Warn, "unverified", 12),
+        };
+        let name_col = Palette::pad_right(
+            &ui.cyan(&check.name),
+            check.name.chars().count(),
+            name_width,
+        );
+        let mut extras = Vec::new();
+        if check.locked {
+            extras.push(ui.magenta("locked"));
+        }
+        if !check.forbid.is_empty() {
+            extras.push(ui.yellow(&format!("forbid: {}", check.forbid.join(", "))));
+        }
+        if let Some(note) = &check.note {
+            extras.push(ui.dim(&format!("({note})")));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", extras.join("  "))
+        };
+        let _ = writeln!(
+            out,
+            "{badge}  {name_col}  {}{suffix}",
+            ui.dim(&check.address)
+        );
+    }
+    out
 }

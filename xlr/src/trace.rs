@@ -6,6 +6,7 @@ use crate::{
     dante::{Device as DanteDevice, Receiver as DanteReceiver},
     pipewire::Endpoint as PwEndpoint,
     studio::{HostStatus, Studio},
+    ui::Palette,
 };
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -330,7 +331,7 @@ fn trace_pipewire_sink(
                         rx_dev.name
                     ),
                     names: rx.names.clone(),
-                    state: format!("subscribed <- {}@{}", tx.name, dante_dev.name),
+                    state: format!("subscribed ← {}@{}", tx.name, dante_dev.name),
                     note: note_for(studio, &rx_addr),
                 });
                 if let Some(rx_host) = rx_dev.host.as_deref() {
@@ -524,7 +525,7 @@ fn trace_dante_rx(
         ),
         names: rx.names.clone(),
         state: match &rx.source {
-            Some(source) => format!("subscribed <- {}@{}", source.channel, source.device),
+            Some(source) => format!("subscribed ← {}@{}", source.channel, source.device),
             None => "unsubscribed".to_owned(),
         },
         note: note_for(studio, &rx_addr),
@@ -631,7 +632,7 @@ fn trace_dante_tx(
             address: rx_addr.to_string(),
             label: format!("{}@{}", rx_channel, rx_dev.name),
             names: rx.names.clone(),
-            state: format!("subscribed <- {}@{}", tx.name, device.name),
+            state: format!("subscribed ← {}@{}", tx.name, device.name),
             note: note_for(studio, &rx_addr),
         });
         if let Some(rx_host) = rx_dev.host.as_deref()
@@ -1033,8 +1034,17 @@ fn on(value: bool) -> &'static str {
 }
 
 impl Trace {
+    #[cfg(test)]
     pub fn render(&self) -> String {
-        let mut out = format!("Trace `{}` ({})\n", self.query, self.resolved);
+        self.render_styled(Palette::plain())
+    }
+
+    pub fn render_styled(&self, ui: Palette) -> String {
+        let mut out = format!(
+            "{}\n{}\n\n",
+            ui.section(&format!("Trace {}", self.query), None),
+            ui.dim(&self.resolved),
+        );
         let tags: Vec<String> = self
             .hops
             .iter()
@@ -1043,7 +1053,7 @@ impl Trace {
                 None => hop.kind.to_owned(),
             })
             .collect();
-        let tag_width = tags.iter().map(String::len).max().unwrap_or(0);
+        let tag_width = tags.iter().map(|t| t.chars().count()).max().unwrap_or(0);
         for (index, (hop, tag)) in self.hops.iter().zip(&tags).enumerate() {
             let starts_branch = index == 0
                 || (hop.kind == "dante-tx"
@@ -1051,25 +1061,51 @@ impl Trace {
                         .hops
                         .get(index - 1)
                         .is_some_and(|prev| prev.kind == "dante-rx"));
-            let prefix = if starts_branch { "  " } else { "→ " };
-            let names = if hop.names.is_empty() {
+            let connector = if index == 0 {
+                ui.cyan("●")
+            } else if starts_branch {
+                ui.cyan("├")
+            } else {
+                ui.cyan("↓")
+            };
+            let tag_styled = Palette::pad_right(&ui.dim(tag), tag.chars().count(), tag_width);
+            let (names_str, _) = ui.tags(&hop.names);
+            let names_suffix = if names_str.is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", hop.names.join(", "))
+                format!("  {names_str}")
+            };
+            let state_styled = if hop.state.contains("unsubscribed")
+                || hop.state.contains("missing")
+                || hop.state.contains("unlinked")
+                || hop.state.contains("mute on")
+            {
+                ui.bold_red(&hop.state)
+            } else if hop.state.contains("unavailable") {
+                ui.yellow(&hop.state)
+            } else if hop.state.contains("running")
+                || hop.state.contains("linked")
+                || hop.state.contains("subscribed")
+                || hop.state.contains("transmitting")
+            {
+                ui.green(&hop.state)
+            } else {
+                ui.dim(&hop.state)
             };
             let _ = writeln!(
                 out,
-                "{prefix}{tag:<tag_width$}  {}{names}  ({})",
-                hop.label, hop.state
+                "  {connector} {tag_styled}  {}{names_suffix}  {}",
+                ui.bold(&hop.label),
+                state_styled
             );
             if let Some(note) = &hop.note {
-                let _ = writeln!(out, "    note: {note}");
+                let _ = writeln!(out, "    {}", ui.dim(&format!("note: {note}")));
             }
         }
         if !self.problems.is_empty() {
-            let _ = writeln!(out, "\nProblems:");
+            let _ = writeln!(out, "\n{}", ui.bold_red("Problems"));
             for problem in &self.problems {
-                let _ = writeln!(out, "  ! {problem}");
+                let _ = writeln!(out, "  {} {problem}", ui.bold_red("!"));
             }
         }
         out

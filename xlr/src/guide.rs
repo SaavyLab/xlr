@@ -1,7 +1,10 @@
 //! `xlr agent-guide`: single-call vocabulary, JSON contract, and safe workflow
 //! for AI agents.
 
-use crate::config::{Config, HostIntent};
+use crate::{
+    config::{Config, HostIntent},
+    ui::Palette,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
 
@@ -122,58 +125,98 @@ pub fn build(config: &Config) -> AgentGuide {
 }
 
 impl AgentGuide {
-    pub fn render(&self) -> String {
+    pub fn render_styled(&self, ui: Palette) -> String {
         let mut out = format!(
-            "# xlr agent guide (v{})\n\n## Safe workflow\n",
-            self.version
+            "{}\n\n",
+            ui.section("xlr agent guide", Some(&format!("v{}", self.version)))
         );
+        let _ = writeln!(out, "{}", ui.subhead("Safe workflow"));
         for step in &self.workflow {
-            let _ = writeln!(out, "{step}");
+            let _ = writeln!(out, "  {step}");
         }
-        let _ = writeln!(out, "\n## Conventions");
+        let _ = writeln!(out, "\n{}", ui.subhead("Conventions"));
         for item in &self.conventions {
-            let _ = writeln!(out, "- {item}");
+            let _ = writeln!(out, "  {} {item}", ui.dim("·"));
         }
-        let _ = writeln!(out, "\n## Canonical addresses");
+        let _ = writeln!(out, "\n{}", ui.subhead("Canonical addresses"));
+        let pat_width = self
+            .addresses
+            .iter()
+            .map(|f| f.pattern.chars().count())
+            .max()
+            .unwrap_or(0);
         for form in &self.addresses {
+            let pat = Palette::pad_right(
+                &ui.cyan(form.pattern),
+                form.pattern.chars().count(),
+                pat_width,
+            );
             let _ = writeln!(
                 out,
-                "- `{}`: {} (e.g. `{}`)",
-                form.pattern, form.meaning, form.example
+                "  {pat}  {}  {}",
+                form.meaning,
+                ui.dim(&format!("e.g. {}", form.example))
             );
         }
-        let _ = writeln!(out, "\n## Commands");
+        let _ = writeln!(out, "\n{}", ui.subhead("Commands"));
+        let cmd_width = self
+            .commands
+            .iter()
+            .map(|c| c.command.chars().count())
+            .max()
+            .unwrap_or(0);
         for cmd in &self.commands {
+            let cmd_col = Palette::pad_right(
+                &ui.bold(cmd.command),
+                cmd.command.chars().count(),
+                cmd_width,
+            );
             let tag = if cmd.mutates {
-                "[writes]"
+                ui.yellow("writes   ")
             } else {
-                "[read-only]"
+                ui.dim("read-only")
             };
-            let _ = writeln!(out, "- `{}` {tag}: {}", cmd.command, cmd.purpose);
+            let _ = writeln!(out, "  {cmd_col}  {tag}  {}", cmd.purpose);
         }
         if !self.local_names.is_empty() {
             let _ = writeln!(
                 out,
-                "\n## Local names ({})",
-                self.local_config.as_deref().unwrap_or("xlr.toml")
+                "\n{}",
+                ui.subhead(&format!(
+                    "Local names ({})",
+                    self.local_config.as_deref().unwrap_or("xlr.toml")
+                ))
             );
+            let name_width = self
+                .local_names
+                .iter()
+                .map(|item| item.name.chars().count())
+                .max()
+                .unwrap_or(0);
             for item in &self.local_names {
+                let name_col =
+                    Palette::pad_right(&ui.cyan(&item.name), item.name.chars().count(), name_width);
                 let mut extras = Vec::new();
                 if item.locked {
-                    extras.push("locked".to_owned());
+                    extras.push(ui.magenta("locked"));
                 }
                 if !item.forbid.is_empty() {
-                    extras.push(format!("forbid: {}", item.forbid.join(", ")));
+                    extras.push(ui.yellow(&format!("forbid: {}", item.forbid.join(", "))));
                 }
                 if let Some(note) = &item.note {
-                    extras.push(note.clone());
+                    extras.push(ui.dim(note));
                 }
                 let suffix = if extras.is_empty() {
                     String::new()
                 } else {
-                    format!(" ({})", extras.join("; "))
+                    format!("  {}", extras.join("  "))
                 };
-                let _ = writeln!(out, "- `{}` -> `{}`{suffix}", item.name, item.address);
+                let _ = writeln!(
+                    out,
+                    "  {name_col}  {} {}{suffix}",
+                    ui.dim("→"),
+                    ui.dim(&item.address)
+                );
             }
         }
         out

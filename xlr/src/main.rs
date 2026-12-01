@@ -20,6 +20,7 @@ mod studio;
 mod tls;
 mod trace;
 mod trust;
+mod ui;
 
 use clap::{Parser, Subcommand};
 use std::{
@@ -27,9 +28,10 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
+use ui::{ColorChoice, Palette};
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(version, about, long_about = None, styles = ui::clap_styles())]
 struct Cli {
     /// IPv4 address of the local interface on the audio network. Defaults to
     /// the interface the OS would use for multicast.
@@ -47,6 +49,10 @@ struct Cli {
     /// Emit JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Control ANSI color output.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
 
     #[command(subcommand)]
     command: Command,
@@ -80,9 +86,44 @@ enum Command {
         #[arg(long)]
         local: bool,
     },
+    /// List your names and check each against live hardware.
+    ///
+    /// Names are defined in `$XLR_CONFIG` or `~/.config/xlr/xlr.toml`:
+    ///
+    ///   [devices]
+    ///   scarlett = "focusrite/<serial>"
+    ///
+    ///   [names]
+    ///   guitar = "focusrite/scarlett/input/1"
+    ///   desktop-left = "dante/<device>/rx/Left"
+    ///   mac-out-9 = "dante/<device>/tx/<channel>"
+    Names,
     /// Print the agent workflow, canonical address grammar, command reference,
     /// and local names/guardrails in one call.
     AgentGuide,
+    /// Route a receiver channel from a transmitter channel, or clear it.
+    ///
+    /// Each side may be one of your names, an address
+    /// (`dante/<device>/rx/<channel>`), or `channel@device`. A receiver may
+    /// also be given by number (`2@device`). The source must exist, the write
+    /// is skipped when the route is already in place, and the result is read
+    /// back.
+    Route {
+        /// The receiver to change, e.g. `desktop-left` or `Left@stage-box`.
+        receiver: String,
+        /// The transmitter to route from, e.g. `mac-out-9` or `Mic 3@foh-rack`.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        source: Option<String>,
+        /// Remove the receiver's subscription instead.
+        #[arg(long)]
+        clear: bool,
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Focusrite interfaces connected to this machine over USB.
+    #[command(subcommand)]
+    Focusrite(FocusriteCommand),
     /// Serve this host's hardware to paired machines.
     ///
     /// Other machines add this one with `xlr hosts add`, then you approve
@@ -130,41 +171,6 @@ enum Command {
     Peers {
         #[command(subcommand)]
         command: Option<PeersCommand>,
-    },
-    /// List your names and check each against live hardware.
-    ///
-    /// Names are defined in `$XLR_CONFIG` or `~/.config/xlr/xlr.toml`:
-    ///
-    ///   [devices]
-    ///   scarlett = "focusrite/<serial>"
-    ///
-    ///   [names]
-    ///   guitar = "focusrite/scarlett/input/1"
-    ///   desktop-left = "dante/<device>/rx/Left"
-    ///   mac-out-9 = "dante/<device>/tx/<channel>"
-    Names,
-    /// Focusrite interfaces connected to this machine over USB.
-    #[command(subcommand)]
-    Focusrite(FocusriteCommand),
-    /// Route a receiver channel from a transmitter channel, or clear it.
-    ///
-    /// Each side may be one of your names, an address
-    /// (`dante/<device>/rx/<channel>`), or `channel@device`. A receiver may
-    /// also be given by number (`2@device`). The source must exist, the write
-    /// is skipped when the route is already in place, and the result is read
-    /// back.
-    Route {
-        /// The receiver to change, e.g. `desktop-left` or `Left@stage-box`.
-        receiver: String,
-        /// The transmitter to route from, e.g. `mac-out-9` or `Mic 3@foh-rack`.
-        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
-        source: Option<String>,
-        /// Remove the receiver's subscription instead.
-        #[arg(long)]
-        clear: bool,
-        /// Show what would change without writing anything.
-        #[arg(long)]
-        dry_run: bool,
     },
 }
 
@@ -234,18 +240,21 @@ enum FocusriteCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let err_ui = Palette::stderr(cli.color);
     match run(&cli) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("xlr: {error}");
+            eprintln!("{}", err_ui.error_line(&error.to_string()));
             ExitCode::FAILURE
         }
     }
 }
 
 fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let ui = Palette::stdout(cli.color);
+    let err_ui = Palette::stderr(cli.color);
     if let Command::Focusrite(command) = &cli.command {
-        return run_focusrite(cli, command);
+        return run_focusrite(cli, command, ui);
     }
     if matches!(&cli.command, Command::AgentGuide) {
         let config = config::Config::load()?;
@@ -253,11 +262,11 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&doc)?);
         } else {
-            print!("{}", doc.render());
+            print!("{}", doc.render_styled(ui));
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(message) = run_pairing(&cli.command, cli.json)? {
+    if let Some(message) = run_pairing(&cli.command, cli.json, ui)? {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -278,10 +287,13 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                print!("{}", status.render());
+                print!("{}", status.render_styled(ui));
             }
             if status.has_errors() {
-                eprintln!("xlr: some devices could not be read; see the `error` fields");
+                eprintln!(
+                    "{}",
+                    err_ui.error_line("some devices could not be read; see the `error` fields")
+                );
                 return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
@@ -293,7 +305,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", report.render());
+                print!("{}", report.render_styled(ui));
             }
             Ok(if report.ok {
                 ExitCode::SUCCESS
@@ -308,7 +320,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&traced)?);
             } else {
-                print!("{}", traced.render());
+                print!("{}", traced.render_styled(ui));
             }
             Ok(if traced.problems.is_empty() {
                 ExitCode::SUCCESS
@@ -320,26 +332,8 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let checks = setup::check_names(&config, &setup::read(&options, &config));
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&checks)?);
-            } else if checks.is_empty() {
-                println!(
-                    "No names defined. Add a [names] table to {}; see `xlr names --help`.",
-                    config.path.as_deref().map_or_else(
-                        || "~/.config/xlr/xlr.toml".to_owned(),
-                        |path| path.display().to_string()
-                    )
-                );
             } else {
-                let width = checks
-                    .iter()
-                    .map(|check| check.name.len())
-                    .max()
-                    .unwrap_or(0);
-                for check in &checks {
-                    println!(
-                        "{:<width$}  {:<10}  {}",
-                        check.name, check.state, check.address
-                    );
-                }
+                print!("{}", setup::render_names(&checks, &config, ui));
             }
             Ok(if checks.iter().any(|check| check.state == "missing") {
                 ExitCode::FAILURE
@@ -382,7 +376,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
-                println!("{}", outcome.render());
+                println!("{}", outcome.render_styled(ui));
             }
             Ok(if outcome.ok {
                 ExitCode::SUCCESS
@@ -396,6 +390,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 fn run_focusrite(
     cli: &Cli,
     command: &FocusriteCommand,
+    ui: Palette,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match command {
         FocusriteCommand::Identify => {
@@ -403,7 +398,7 @@ fn run_focusrite(
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&identities)?);
             } else {
-                print!("{}", focusrite::render_identities(&identities));
+                print!("{}", focusrite::render_identities(&identities, ui));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -412,7 +407,7 @@ fn run_focusrite(
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                print!("{}", status.render());
+                print!("{}", status.render_styled(ui));
             }
             Ok(if status.has_errors() {
                 ExitCode::FAILURE
@@ -424,7 +419,7 @@ fn run_focusrite(
 }
 
 /// Runs identity and pairing commands, which need no network options.
-fn run_pairing(command: &Command, json: bool) -> Result<Option<String>, String> {
+fn run_pairing(command: &Command, json: bool, ui: Palette) -> Result<Option<String>, String> {
     let home = || remote::home();
     Ok(Some(match command {
         Command::Id => {
@@ -432,7 +427,7 @@ fn run_pairing(command: &Command, json: bool) -> Result<Option<String>, String> 
             if json {
                 to_json(&info)?
             } else {
-                pairing::render_id(&info)
+                pairing::render_id(&info, ui)
             }
         }
         Command::Pair {
@@ -457,7 +452,7 @@ fn run_pairing(command: &Command, json: bool) -> Result<Option<String>, String> 
                 if json {
                     to_json(&entries)?
                 } else {
-                    pairing::render_hosts(&entries)
+                    pairing::render_hosts(&entries, ui)
                 }
             }
             Some(HostsCommand::Add {
@@ -476,7 +471,7 @@ fn run_pairing(command: &Command, json: bool) -> Result<Option<String>, String> 
                 if json {
                     to_json(&peers)?
                 } else {
-                    pairing::render_peers(&peers)
+                    pairing::render_peers(&peers, ui)
                 }
             }
             Some(PeersCommand::Approve {

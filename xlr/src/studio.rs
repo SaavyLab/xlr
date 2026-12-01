@@ -13,6 +13,7 @@ use crate::{
     remote::{self, Request},
     setup::Setup,
     trust::Hosts,
+    ui::Palette,
 };
 use serde::Serialize;
 use std::{fmt::Write as _, path::Path};
@@ -232,36 +233,48 @@ impl Studio {
             })
     }
 
-    pub fn render(&self) -> String {
-        let mut out = format!("══ Dante network ══\n{}", self.dante.render());
+    pub fn render_styled(&self, ui: Palette) -> String {
+        let mut out = format!(
+            "{}\n{}",
+            ui.section("Dante Network", None),
+            self.dante.render_styled(ui)
+        );
         for host in &self.hosts {
-            let _ = writeln!(
-                out,
-                "══ {}{} ══",
-                host.name,
-                if host.local { " (this host)" } else { "" }
-            );
+            let subtitle = host.local.then_some("(this host)");
+            let _ = writeln!(out, "{}", ui.section(&host.name, subtitle));
             if let Some(reason) = &host.unavailable {
-                let _ = writeln!(out, "unavailable: {reason}\n");
+                let _ = writeln!(
+                    out,
+                    "  {}\n",
+                    ui.yellow(&format!("! unavailable: {reason}"))
+                );
                 continue;
             }
             if let Some(error) = &host.error {
-                let _ = writeln!(out, "error: {error}\n");
+                let _ = writeln!(out, "  {}\n", ui.bold_red(&format!("✗ error: {error}")));
                 continue;
             }
+            let mut printed_any = false;
             if let Some(focusrite) = host
                 .focusrite
                 .as_ref()
                 .filter(|status| status.error.is_some() || !status.devices.is_empty())
             {
-                let _ = write!(out, "── Focusrite (USB) ──\n{}", focusrite.render());
+                let _ = writeln!(out, "{}", ui.subhead("Focusrite (USB)"));
+                out.push_str(&focusrite.render_styled(ui));
+                printed_any = true;
             }
             if let Some(pipewire) = host
                 .pipewire
                 .as_ref()
                 .filter(|status| status.unavailable.is_none())
             {
-                let _ = write!(out, "── PipeWire ──\n{}", pipewire.render());
+                let _ = writeln!(out, "{}", ui.subhead("PipeWire"));
+                out.push_str(&pipewire.render_styled(ui));
+                printed_any = true;
+            }
+            if !printed_any {
+                let _ = writeln!(out, "  {}", ui.dim("(no local USB or PipeWire hardware)"));
             }
             out.push('\n');
         }

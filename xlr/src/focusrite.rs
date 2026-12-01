@@ -1,6 +1,6 @@
 //! Focusrite backend: USB identification and read-only settings.
 
-use crate::dante::tags;
+use crate::ui::Palette;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, time::Duration};
 use xlr_focusrite::usb::{FoundDevice, Session, UsbError, find_devices};
@@ -43,10 +43,13 @@ impl FocusriteStatus {
         self.error.is_some() || self.devices.iter().any(|device| device.error.is_some())
     }
 
-    pub fn render(&self) -> String {
+    pub fn render_styled(&self, ui: Palette) -> String {
         match &self.error {
-            Some(error) => format!("Focusrite USB enumeration failed: {error}\n"),
-            None => render_statuses(&self.devices),
+            Some(error) => format!(
+                "{}\n",
+                ui.bold_red(&format!("✗ Focusrite USB enumeration failed: {error}"))
+            ),
+            None => render_statuses(&self.devices, ui),
         }
     }
 }
@@ -163,44 +166,43 @@ fn read(device: &FoundDevice, timeout: Duration) -> Status {
     status
 }
 
-pub fn render_identities(identities: &[Identity]) -> String {
+pub fn render_identities(identities: &[Identity], ui: Palette) -> String {
     let mut out = String::new();
     if identities.is_empty() {
-        out.push_str("No Focusrite USB devices found.\n");
+        let _ = writeln!(out, "{}", ui.dim("No Focusrite USB devices found."));
+        return out;
     }
     for device in identities {
-        let _ = writeln!(
-            out,
-            "{}  ({}, {}, serial {}){}",
-            device.product.as_deref().unwrap_or("Focusrite device"),
-            device.model.as_deref().unwrap_or("unsupported model"),
+        let badge = if device.supported {
+            ui.green("supported")
+        } else {
+            ui.yellow("unsupported")
+        };
+        let meta = format!(
+            "{} · {} · serial {}",
+            device.model.as_deref().unwrap_or("unknown model"),
             device.product_id,
             device.serial.as_deref().unwrap_or("?"),
-            if device.supported {
-                ""
-            } else {
-                "  [unsupported]"
-            },
+        );
+        let _ = writeln!(
+            out,
+            "{}  {}  {badge}",
+            ui.bold(device.product.as_deref().unwrap_or("Focusrite device")),
+            ui.dim(&meta),
         );
     }
     out
 }
 
-pub fn render_statuses(statuses: &[Status]) -> String {
+pub fn render_statuses(statuses: &[Status], ui: Palette) -> String {
     let mut out = String::new();
     if statuses.is_empty() {
-        out.push_str("No Focusrite USB devices found.\n");
+        let _ = writeln!(out, "{}", ui.dim("No Focusrite USB devices found."));
+        return out;
     }
-    let on = |value: bool| if value { "on" } else { "off" };
     for device in statuses {
-        let _ = writeln!(
-            out,
-            "{}  ({}, firmware {})",
-            device
-                .identity
-                .product
-                .as_deref()
-                .unwrap_or("Focusrite device"),
+        let meta = format!(
+            "{} · fw {}",
             device
                 .identity
                 .model
@@ -210,39 +212,91 @@ pub fn render_statuses(statuses: &[Status]) -> String {
                 .firmware
                 .map_or_else(|| "?".to_owned(), |firmware| firmware.to_string()),
         );
+        let _ = writeln!(
+            out,
+            "{}  {}",
+            ui.bold(
+                device
+                    .identity
+                    .product
+                    .as_deref()
+                    .unwrap_or("Focusrite device")
+            ),
+            ui.dim(&meta),
+        );
         if let Some(reason) = &device.unavailable {
-            let _ = writeln!(out, "  unavailable: {reason}");
+            let _ = writeln!(out, "  {}", ui.yellow(&format!("! unavailable: {reason}")));
             continue;
         }
         if let Some(error) = &device.error {
-            let _ = writeln!(out, "  error: {error}");
+            let _ = writeln!(out, "  {}", ui.bold_red(&format!("✗ error: {error}")));
             continue;
         }
         if let Some(monitor) = &device.monitor {
-            let _ = writeln!(
-                out,
-                "  monitor  mute {}  dim {}",
-                on(monitor.mute),
-                on(monitor.dim)
-            );
-        }
-        for group in &device.phantom_groups {
-            let _ = writeln!(out, "  48V {:<5}  {}", group.inputs, on(group.on));
-        }
-        for input in &device.inputs {
-            let mode = match input.instrument {
-                Some(true) => "  inst",
-                Some(false) => "  line",
-                None => "",
+            let mute = if monitor.mute {
+                ui.bold_red("on")
+            } else {
+                ui.dim("off")
+            };
+            let dim = if monitor.dim {
+                ui.yellow("on")
+            } else {
+                ui.dim("off")
+            };
+            let (tag_str, _) = ui.tags(&monitor.names);
+            let suffix = if tag_str.is_empty() {
+                String::new()
+            } else {
+                format!("  {tag_str}")
             };
             let _ = writeln!(
                 out,
-                "  in {}  pad {:<3}  air {:<3}{mode}{}",
-                input.input,
-                on(input.pad),
-                on(input.air),
-                tags(&input.names),
+                "  {}  mute {mute}  dim {dim}{suffix}",
+                ui.dim("monitor")
             );
+        }
+        if !device.phantom_groups.is_empty() {
+            let groups: Vec<String> = device
+                .phantom_groups
+                .iter()
+                .map(|group| {
+                    let state = if group.on {
+                        ui.bold_yellow("on")
+                    } else {
+                        ui.dim("off")
+                    };
+                    format!("{} {state}", ui.dim(&group.inputs))
+                })
+                .collect();
+            let _ = writeln!(out, "  {}      {}", ui.dim("48V"), groups.join("   "));
+        }
+        for input in &device.inputs {
+            let pad = if input.pad {
+                ui.yellow("on ")
+            } else {
+                ui.dim("off")
+            };
+            let air = if input.air {
+                ui.green("on ")
+            } else {
+                ui.dim("off")
+            };
+            let mode = match input.instrument {
+                Some(true) => format!("  {}", ui.green("inst")),
+                Some(false) => format!("  {}", ui.dim("line")),
+                None => "      ".to_owned(),
+            };
+            let (tag_str, _) = ui.tags(&input.names);
+            let suffix = if tag_str.is_empty() {
+                String::new()
+            } else {
+                format!("  {tag_str}")
+            };
+            let line = format!(
+                "  {}  pad {pad}  air {air}{mode}{suffix}",
+                ui.dim(&format!("in {:>2}", input.input)),
+            );
+            let _ = writeln!(out, "{}", line.trim_end());
         }
     }
     out

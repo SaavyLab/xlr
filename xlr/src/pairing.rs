@@ -5,6 +5,7 @@ use crate::{
     identity::{Fingerprint, Identity, pairing_code},
     remote::{self, Request},
     trust::{Host, Hosts, Peer, Peers, Role},
+    ui::Palette,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -65,10 +66,13 @@ pub fn id_info(home: &Path) -> Result<IdInfo, String> {
     })
 }
 
-pub fn render_id(info: &IdInfo) -> String {
+pub fn render_id(info: &IdInfo, ui: Palette) -> String {
     format!(
-        "{}  ({})\nfingerprint {}",
-        info.name, info.short, info.fingerprint
+        "{}  {}\n{} {}",
+        ui.bold(&info.name),
+        ui.cyan(&info.short),
+        ui.dim("fingerprint"),
+        ui.dim(&info.fingerprint)
     )
 }
 
@@ -120,29 +124,65 @@ pub fn list_hosts_data(home: &Path) -> Result<Vec<HostEntry>, String> {
     Ok(entries)
 }
 
-pub fn render_hosts(entries: &[HostEntry]) -> String {
+pub fn render_hosts(entries: &[HostEntry], ui: Palette) -> String {
     if entries.is_empty() {
-        return "No hosts. Add one with `xlr hosts add <address>`.".to_owned();
+        return ui.dim("No hosts. Add one with `xlr hosts add <address>` or `xlr pair <address>`.");
     }
+    let name_width = entries
+        .iter()
+        .map(|entry| entry.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let addr_width = entries
+        .iter()
+        .map(|entry| entry.address.chars().count())
+        .max()
+        .unwrap_or(0);
     entries
         .iter()
         .map(|entry| {
+            let name_col = Palette::pad_right(
+                &ui.bold(&entry.name),
+                entry.name.chars().count(),
+                name_width,
+            );
+            let addr_col = Palette::pad_right(
+                &ui.dim(&entry.address),
+                entry.address.chars().count(),
+                addr_width,
+            );
             let status = match entry.state {
-                "paired" => format!("paired ({})", entry.role.as_deref().unwrap_or("?")),
+                "paired" => {
+                    let role = entry.role.as_deref().unwrap_or("?");
+                    let role_styled = if role == "control" {
+                        ui.magenta(role)
+                    } else {
+                        ui.cyan(role)
+                    };
+                    format!("{} ({role_styled})", ui.green("● paired"))
+                }
                 "pending" => format!(
-                    "awaiting approval: on {}, run `xlr peers approve {}`",
-                    entry.name,
-                    entry.code.as_deref().unwrap_or_default().replace(' ', "")
+                    "{}  {}",
+                    ui.yellow("◐ pending"),
+                    ui.dim(&format!(
+                        "on {}, run `xlr peers approve {}`",
+                        entry.name,
+                        entry.code.as_deref().unwrap_or_default().replace(' ', "")
+                    ))
                 ),
                 "unreachable" => {
-                    format!("unreachable: {}", entry.detail.as_deref().unwrap_or("?"))
+                    let raw = entry.detail.as_deref().unwrap_or("?");
+                    let prefix = format!("{}: ", entry.address);
+                    let concise = raw.strip_prefix(&prefix).unwrap_or(raw);
+                    format!("{}  {}", ui.bold_red("✗ unreachable"), ui.dim(concise))
                 }
-                _ => format!("error: {}", entry.detail.as_deref().unwrap_or("?")),
+                _ => format!(
+                    "{}  {}",
+                    ui.bold_red("✗ error"),
+                    entry.detail.as_deref().unwrap_or("?")
+                ),
             };
-            format!(
-                "{}  {}  {}  {status}",
-                entry.name, entry.address, entry.short
-            )
+            format!("{name_col}  {addr_col}  {}  {status}", ui.dim(&entry.short))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -353,26 +393,46 @@ pub fn list_peers_data(home: &Path) -> Result<PeersList, String> {
     Ok(PeersList { approved, pending })
 }
 
-pub fn render_peers(list: &PeersList) -> String {
+pub fn render_peers(list: &PeersList, ui: Palette) -> String {
     if list.approved.is_empty() && list.pending.is_empty() {
-        return "No peers. Another machine can request access with `xlr hosts add`.".to_owned();
+        return ui.dim("No peers. Another machine can request access with `xlr pair <address>`.");
     }
+    let name_width = list
+        .approved
+        .iter()
+        .map(|p| p.name.chars().count())
+        .chain(list.pending.iter().map(|p| p.name.chars().count()))
+        .max()
+        .unwrap_or(0);
     let mut lines = Vec::new();
     for peer in &list.approved {
+        let name_col =
+            Palette::pad_right(&ui.bold(&peer.name), peer.name.chars().count(), name_width);
+        let role = match peer.role {
+            Role::Read => ui.cyan("read"),
+            Role::Control => ui.magenta("control"),
+        };
         lines.push(format!(
-            "{}  {}  {}",
-            peer.name,
-            peer.short,
-            format!("{:?}", peer.role).to_lowercase()
+            "{}  {name_col}  {}  {role}",
+            ui.green("●"),
+            ui.dim(&peer.short)
         ));
     }
     for pending in &list.pending {
+        let name_col = Palette::pad_right(
+            &ui.bold(&pending.name),
+            pending.name.chars().count(),
+            name_width,
+        );
         lines.push(format!(
-            "{}  {}  pending, code {}: approve with `xlr peers approve {}`",
-            pending.name,
-            pending.short,
-            pending.code,
-            pending.code.replace(' ', "")
+            "{}  {name_col}  {}  {}  {}",
+            ui.yellow("◐"),
+            ui.dim(&pending.short),
+            ui.yellow(&format!("pending ({})", pending.code)),
+            ui.dim(&format!(
+                "approve: `xlr peers approve {}`",
+                pending.code.replace(' ', "")
+            ))
         ));
     }
     lines.join("\n")

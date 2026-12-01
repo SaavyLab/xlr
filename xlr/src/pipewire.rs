@@ -1,6 +1,6 @@
 //! PipeWire backend: the desktop audio graph, read-only.
 
-use crate::dante::tags;
+use crate::ui::Palette;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use xlr_pipewire::{Direction, PipewireError};
@@ -90,40 +90,68 @@ impl PipewireStatus {
         self.error.is_some()
     }
 
-    pub fn render(&self) -> String {
+    pub fn render_styled(&self, ui: Palette) -> String {
         if let Some(reason) = &self.unavailable {
-            return format!("unavailable: {reason}\n");
+            return format!("  {}\n", ui.yellow(&format!("! unavailable: {reason}")));
         }
         if let Some(error) = &self.error {
-            return format!("error: {error}\n");
+            return format!("  {}\n", ui.bold_red(&format!("✗ error: {error}")));
         }
         let mut out = String::new();
         for (heading, endpoints, arrow) in [
-            ("outputs", &self.outputs, "<-"),
-            ("inputs", &self.inputs, "->"),
+            ("outputs", &self.outputs, "←"),
+            ("inputs", &self.inputs, "→"),
         ] {
-            let _ = writeln!(out, "{heading}");
+            let _ = writeln!(out, "  {}", ui.dim(heading));
             if endpoints.is_empty() {
-                let _ = writeln!(out, "  (none)");
+                let _ = writeln!(out, "    {}", ui.dim("(none)"));
+                continue;
             }
             for endpoint in endpoints {
+                let state = endpoint.state.as_deref().unwrap_or("?");
+                let marker = match (endpoint.default, state) {
+                    (true, "running") => ui.green("●"),
+                    (true, _) => ui.yellow("●"),
+                    (false, "running") => ui.green("○"),
+                    (false, _) => ui.dim("○"),
+                };
+                let label = endpoint.description.as_deref().unwrap_or(&endpoint.node);
+                let label_styled = if endpoint.default {
+                    ui.bold(label)
+                } else {
+                    label.to_owned()
+                };
+                let state_styled = match state {
+                    "running" => ui.green(state),
+                    "idle" => ui.dim(state),
+                    "suspended" => ui.dim(state),
+                    other => ui.yellow(other),
+                };
+                let (tag_str, _) = ui.tags(&endpoint.names);
+                let tag_suffix = if tag_str.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {tag_str}")
+                };
                 let _ = writeln!(
                     out,
-                    "  {} {}  ({}){}",
-                    if endpoint.default { "*" } else { " " },
-                    endpoint.description.as_deref().unwrap_or(&endpoint.node),
-                    endpoint.state.as_deref().unwrap_or("?"),
-                    tags(&endpoint.names),
+                    "    {marker} {label_styled}  {state_styled}{tag_suffix}",
                 );
                 if !endpoint.streams.is_empty() {
-                    let _ = writeln!(out, "      {arrow} {}", endpoint.streams.join(", "));
+                    let _ = writeln!(
+                        out,
+                        "        {} {}",
+                        ui.cyan(arrow),
+                        endpoint.streams.join(", ")
+                    );
                 }
             }
         }
         if !self.unlinked_streams.is_empty() {
             let _ = writeln!(
                 out,
-                "unlinked streams: {}",
+                "  {} {}",
+                ui.yellow("! unlinked streams:"),
                 self.unlinked_streams.join(", ")
             );
         }

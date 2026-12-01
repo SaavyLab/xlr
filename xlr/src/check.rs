@@ -5,6 +5,7 @@ use crate::{
     config::{ExpectedSource, HostIntent},
     dante::{Device as DanteDevice, Receiver as DanteReceiver},
     studio::{HostStatus, Studio},
+    ui::{Palette, StatusKind},
 };
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -418,43 +419,55 @@ fn push_bool_check(
 }
 
 impl CheckReport {
+    #[cfg(test)]
     pub fn render(&self) -> String {
+        self.render_styled(Palette::plain())
+    }
+
+    pub fn render_styled(&self, ui: Palette) -> String {
         let mut out = String::new();
         for issue in &self.host_issues {
-            let _ = writeln!(
-                out,
-                "HOST {:<11}  {}  {}",
-                issue.kind.to_uppercase(),
-                issue.host,
-                issue.message
-            );
+            let badge = if issue.kind == "error" {
+                ui.status_badge(StatusKind::Err, "host error", 12)
+            } else {
+                ui.status_badge(StatusKind::Warn, "host unavail", 14)
+            };
+            let _ = writeln!(out, "{badge}  {}  {}", ui.bold(&issue.host), issue.message);
+        }
+        if !self.host_issues.is_empty() && !self.items.is_empty() {
+            out.push('\n');
         }
         if self.items.is_empty() {
             let _ = writeln!(
                 out,
-                "No named items configured. Add [names] entries to xlr.toml; see `xlr names --help`."
+                "{}",
+                ui.dim("No named items configured. Add [names] entries to xlr.toml; see `xlr names --help`.")
             );
             return out;
         }
         let host_width = self
             .items
             .iter()
-            .map(|item| item.host.len())
+            .map(|item| item.host.chars().count())
             .max()
             .unwrap_or(0);
         let name_width = self
             .items
             .iter()
-            .map(|item| item.name.len())
+            .map(|item| item.name.chars().count())
             .max()
             .unwrap_or(0);
         for item in &self.items {
-            let label = match item.state {
-                "ok" => "OK",
-                "drift" => "DRIFT",
-                "missing" => "MISSING",
-                _ => "UNVERIFIED",
+            let badge = match item.state {
+                "ok" => ui.status_badge(StatusKind::Ok, "ok", 12),
+                "drift" => ui.status_badge(StatusKind::Err, "drift", 12),
+                "missing" => ui.status_badge(StatusKind::Err, "missing", 12),
+                _ => ui.status_badge(StatusKind::Warn, "unverified", 12),
             };
+            let host_col =
+                Palette::pad_right(&ui.dim(&item.host), item.host.chars().count(), host_width);
+            let name_col =
+                Palette::pad_right(&ui.cyan(&item.name), item.name.chars().count(), name_width);
             let detail = match item.state {
                 "drift" => item
                     .fields
@@ -463,21 +476,26 @@ impl CheckReport {
                     .map(|field| {
                         format!(
                             "{}: expected {}, actual {}",
-                            field.field, field.expected, field.actual
+                            ui.bold(field.field),
+                            ui.green(&field.expected),
+                            ui.red(&field.actual)
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("; "),
-                "missing" | "unverified" => item.reason.clone().unwrap_or_default(),
+                "missing" => ui.red(item.reason.as_deref().unwrap_or_default()),
+                "unverified" => ui.yellow(item.reason.as_deref().unwrap_or_default()),
                 _ => {
                     if item.fields.is_empty() {
-                        item.address.clone()
+                        ui.dim(&item.address)
                     } else {
                         item.fields
                             .iter()
-                            .map(|field| format!("{}={}", field.field, field.actual))
+                            .map(|field| {
+                                format!("{}={}", ui.dim(field.field), ui.green(&field.actual))
+                            })
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join("  ")
                     }
                 }
             };
@@ -485,18 +503,28 @@ impl CheckReport {
                 .note
                 .as_deref()
                 .filter(|_| item.state != "ok")
-                .map_or_else(String::new, |note| format!("  (note: {note})"));
-            let _ = writeln!(
-                out,
-                "{:<10}  {:<host_width$}  {:<name_width$}  {detail}{note}",
-                label, item.host, item.name
-            );
+                .map_or_else(String::new, |note| {
+                    format!("  {}", ui.dim(&format!("(note: {note})")))
+                });
+            let _ = writeln!(out, "{badge}  {host_col}  {name_col}  {detail}{note}");
         }
-        let _ = writeln!(
-            out,
-            "\nSummary: {} ok, {} drift, {} missing, {} unverified",
-            self.summary.ok, self.summary.drift, self.summary.missing, self.summary.unverified
-        );
+        let mut parts = vec![ui.green(&format!("{} ok", self.summary.ok))];
+        if self.summary.drift > 0 {
+            parts.push(ui.bold_red(&format!("{} drift", self.summary.drift)));
+        } else {
+            parts.push(ui.dim("0 drift"));
+        }
+        if self.summary.missing > 0 {
+            parts.push(ui.bold_red(&format!("{} missing", self.summary.missing)));
+        } else {
+            parts.push(ui.dim("0 missing"));
+        }
+        if self.summary.unverified > 0 {
+            parts.push(ui.yellow(&format!("{} unverified", self.summary.unverified)));
+        } else {
+            parts.push(ui.dim("0 unverified"));
+        }
+        let _ = writeln!(out, "\n{}", parts.join(&ui.dim(" · ")));
         out
     }
 }
@@ -692,7 +720,7 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.summary.drift, 2);
         let rendered = report.render();
-        assert!(rendered.contains("DRIFT"), "{rendered}");
+        assert!(rendered.contains("drift"), "{rendered}");
         assert!(rendered.contains("note: direct in"), "{rendered}");
         assert!(
             rendered.contains("expected Scarlett 18i20:Channel 9@saavys-Mac-mini, actual none"),

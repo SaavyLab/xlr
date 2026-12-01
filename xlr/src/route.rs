@@ -4,6 +4,7 @@ use crate::{
     address::Address,
     config::Config,
     dante::{self, Options, Source},
+    ui::Palette,
 };
 use serde::Serialize;
 use std::{thread, time::Duration};
@@ -269,50 +270,93 @@ fn split_address(address: &str) -> Result<(&str, &str), String> {
 }
 
 impl Outcome {
-    pub fn render(&self) -> String {
+    pub fn render_styled(&self, ui: Palette) -> String {
         let show = |source: &Option<Source>| match source {
-            Some(source) => format!(
-                "{}@{}{}",
-                source.channel,
-                source.device,
-                dante::tags(&source.names)
-            ),
-            None => "(nothing)".to_owned(),
+            Some(source) => {
+                let (tag_str, _) = ui.tags(&source.names);
+                let suffix = if tag_str.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {tag_str}")
+                };
+                format!(
+                    "{}{}{suffix}",
+                    source.channel,
+                    ui.dim(&format!("@{}", source.device)),
+                )
+            }
+            None => ui.dim("(nothing)"),
         };
         let receiver = match &self.receiver.name {
-            Some(name) => format!("{name}@{} (rx {})", self.device, self.receiver.channel),
-            None => format!("rx {}@{}", self.receiver.channel, self.device),
+            Some(name) => format!(
+                "{}{} {}",
+                ui.bold(name),
+                ui.dim(&format!("@{}", self.device)),
+                ui.dim(&format!("(rx {})", self.receiver.channel))
+            ),
+            None => format!(
+                "{}{}",
+                ui.bold(&format!("rx {}", self.receiver.channel)),
+                ui.dim(&format!("@{}", self.device))
+            ),
         };
         if self.before == self.requested {
-            return format!("{receiver} already <- {}", show(&self.requested));
+            return format!(
+                "{} {receiver} already {} {}",
+                ui.dim("· unchanged"),
+                ui.dim("←"),
+                show(&self.requested)
+            );
         }
         if self.dry_run {
             return format!(
-                "would route {receiver}: {} -> {}",
+                "{} {receiver}  {} {} {}",
+                ui.yellow("! dry-run"),
                 show(&self.before),
+                ui.cyan("→"),
                 show(&self.requested)
             );
         }
         let mut line = if self.ok {
-            format!("routed {receiver} <- {}", show(&self.after))
+            format!(
+                "{} {receiver} {} {} {}",
+                ui.green("✓ routed"),
+                ui.cyan("←"),
+                show(&self.after),
+                ui.dim(&format!("(was {})", plain_source(&self.before)))
+            )
         } else {
             format!(
-                "route NOT confirmed for {receiver}: requested {}, device reports {}",
+                "{} {receiver}: requested {}, device reports {}",
+                ui.bold_red("✗ not confirmed"),
                 show(&self.requested),
                 show(&self.after)
             )
         };
         if let Some(error) = &self.write_error {
-            line.push_str(&format!("\n  write reported: {error}"));
+            line.push_str(&format!(
+                "\n  {}",
+                ui.red(&format!("write reported: {error}"))
+            ));
         }
         if let Some(restored) = self.restored {
-            line.push_str(if restored {
-                "\n  previous route restored and verified"
-            } else {
-                "\n  attempted to restore previous route, but restore did not confirm"
-            });
+            line.push_str(&format!(
+                "\n  {}",
+                if restored {
+                    ui.yellow("previous route restored and verified")
+                } else {
+                    ui.bold_red("attempted to restore previous route, but restore did not confirm")
+                }
+            ));
         }
         line
+    }
+}
+
+fn plain_source(source: &Option<Source>) -> String {
+    match source {
+        Some(source) => format!("{}@{}", source.channel, source.device),
+        None => "nothing".to_owned(),
     }
 }
 
