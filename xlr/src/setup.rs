@@ -2,7 +2,7 @@
 
 use crate::{
     address::Address,
-    config::Config,
+    config::{Config, HostIntent},
     dante::{self, DanteStatus},
     focusrite::{self, FocusriteStatus},
     pipewire::{self, PipewireStatus},
@@ -16,6 +16,9 @@ pub struct Setup {
     /// plus any (such as Dante Via) at this host's own address.
     #[serde(default)]
     pub owned_dante: Vec<String>,
+    /// Configured names, notes, expectations, and guardrails on this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent: Vec<HostIntent>,
     pub dante: DanteStatus,
     pub focusrite: FocusriteStatus,
     pub pipewire: PipewireStatus,
@@ -35,6 +38,7 @@ pub fn read(options: &dante::Options, config: &Config) -> Setup {
     }
     let mut setup = Setup {
         owned_dante,
+        intent: config.host_intent(),
         dante,
         focusrite: focusrite::status(options.timeout),
         pipewire: pipewire::status(),

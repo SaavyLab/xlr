@@ -32,6 +32,9 @@ pub struct Outcome {
     /// Why the write reported failure, if it did. The device may still have
     /// applied it; `after` is what it reports now.
     pub write_error: Option<String>,
+    /// Set when the write failed verification and xlr tried to restore `before`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<bool>,
     /// Whether the receiver now matches the request (or, for a dry run,
     /// whether the plan is valid).
     pub ok: bool,
@@ -95,12 +98,15 @@ pub fn run(
         wrote: false,
         dry_run,
         write_error: None,
+        restored: None,
         ok: true,
     };
     if before == requested {
         name_sources(&mut outcome, config);
         return Ok(outcome);
     }
+    let action = requested.is_none().then_some("clear");
+    check_receiver_guardrails(config, device.name(), channel.value(), entry.name(), action)?;
     let protocol = device.arc_protocol();
     if !matches!(protocol, Some(VIA_PROTOCOL | PAGED_PROTOCOL)) {
         return Err(format!(
@@ -116,24 +122,71 @@ pub fn run(
         return Ok(outcome);
     }
 
-    let selector = requested
-        .as_ref()
-        .map(|source| TransmitterSelector::new(source.device.clone(), source.channel.clone()))
-        .transpose()?;
-    let written = match protocol {
-        Some(VIA_PROTOCOL) => client.apply_subscription(channel, selector.as_ref()),
-        _ => {
-            let capacity = u8::try_from(receivers.len().clamp(1, 32)).expect("clamped");
-            client.apply_paged_subscription(PAGED_PROTOCOL, capacity, channel, selector.as_ref())
-        }
-    };
+    let capacity = u8::try_from(receivers.len().clamp(1, 32)).expect("clamped");
+    let written = write_subscription(&mut client, protocol, capacity, channel, requested.as_ref())?;
     outcome.wrote = true;
     outcome.write_error = written.err().map(|error| error.to_string());
 
     outcome.after = read_back(&mut client, channel, device.name(), &requested)?;
     outcome.ok = outcome.after == requested;
+    if !outcome.ok && outcome.after != before {
+        let _ = write_subscription(&mut client, protocol, capacity, channel, before.as_ref());
+        if let Ok(restored_state) = read_back(&mut client, channel, device.name(), &before) {
+            outcome.restored = Some(restored_state == before);
+            outcome.after = restored_state;
+        } else {
+            outcome.restored = Some(false);
+        }
+    }
     name_sources(&mut outcome, config);
     Ok(outcome)
+}
+
+fn write_subscription(
+    client: &mut ArcClient,
+    protocol: Option<u16>,
+    capacity: u8,
+    channel: ReceiverChannel,
+    source: Option<&Source>,
+) -> Result<Result<(), xlr_dante::ArcClientError>, Box<dyn std::error::Error>> {
+    let selector = source
+        .map(|source| TransmitterSelector::new(source.device.clone(), source.channel.clone()))
+        .transpose()?;
+    let written = match protocol {
+        Some(VIA_PROTOCOL) => client
+            .apply_subscription(channel, selector.as_ref())
+            .map(|_| ()),
+        _ => client
+            .apply_paged_subscription(PAGED_PROTOCOL, capacity, channel, selector.as_ref())
+            .map(|_| ()),
+    };
+    Ok(written)
+}
+
+fn check_receiver_guardrails(
+    config: &Config,
+    device: &str,
+    channel: u16,
+    name: Option<&str>,
+    action: Option<&str>,
+) -> Result<(), String> {
+    config.check_guardrails(
+        &Address::DanteRx {
+            device: device.to_owned(),
+            channel: channel.to_string(),
+        },
+        action,
+    )?;
+    if let Some(name) = name {
+        config.check_guardrails(
+            &Address::DanteRx {
+                device: device.to_owned(),
+                channel: name.to_owned(),
+            },
+            action,
+        )?;
+    }
+    Ok(())
 }
 
 /// Re-reads the receiver until it matches `requested` or attempts run out.
@@ -251,6 +304,13 @@ impl Outcome {
         };
         if let Some(error) = &self.write_error {
             line.push_str(&format!("\n  write reported: {error}"));
+        }
+        if let Some(restored) = self.restored {
+            line.push_str(if restored {
+                "\n  previous route restored and verified"
+            } else {
+                "\n  attempted to restore previous route, but restore did not confirm"
+            });
         }
         line
     }

@@ -5,6 +5,7 @@
 //! under the host that reported them.
 
 use crate::{
+    config::HostIntent,
     dante::{DanteStatus, Source},
     focusrite::FocusriteStatus,
     identity::{Fingerprint, Identity},
@@ -33,6 +34,9 @@ pub struct HostStatus {
     pub focusrite: Option<FocusriteStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipewire: Option<PipewireStatus>,
+    /// Configured names, notes, expectations, and guardrails reported by this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent: Vec<HostIntent>,
     /// Why the host was not read, when that is expected (awaiting pairing).
     pub unavailable: Option<String>,
     pub error: Option<String>,
@@ -82,6 +86,7 @@ pub fn read(local: impl FnOnce() -> Setup + Send, home: Option<&Path>) -> Studio
                 .map(|identity| identity.fingerprint.to_string()),
             focusrite: Some(local_setup.focusrite),
             pipewire: Some(local_setup.pipewire),
+            intent: local_setup.intent,
             unavailable: None,
             error: None,
         }],
@@ -96,6 +101,7 @@ pub fn read(local: impl FnOnce() -> Setup + Send, home: Option<&Path>) -> Studio
             fingerprint: Some(fingerprint),
             focusrite: None,
             pipewire: None,
+            intent: Vec::new(),
             unavailable: None,
             error: None,
         };
@@ -110,6 +116,7 @@ pub fn read(local: impl FnOnce() -> Setup + Send, home: Option<&Path>) -> Studio
                 merge_dante(&mut studio.dante, setup.dante);
                 host.focusrite = Some(setup.focusrite);
                 host.pipewire = Some(setup.pipewire);
+                host.intent = setup.intent;
             }
             Err(Unread::Pending(message)) => host.unavailable = Some(message),
             Err(Unread::Failed(message)) => host.error = Some(message),
