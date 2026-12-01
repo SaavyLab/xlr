@@ -4,9 +4,11 @@
 //! the same commands serve people and AI agents.
 
 mod address;
+mod check;
 mod config;
 mod dante;
 mod focusrite;
+mod guide;
 mod identity;
 mod network;
 mod pairing;
@@ -16,6 +18,7 @@ mod route;
 mod setup;
 mod studio;
 mod tls;
+mod trace;
 mod trust;
 
 use clap::{Parser, Subcommand};
@@ -59,6 +62,27 @@ enum Command {
         #[arg(long)]
         local: bool,
     },
+    /// Compare live hardware across hosts against declared names and
+    /// expectations in `xlr.toml`.
+    Check {
+        /// Check only this machine, not the hosts in `xlr hosts`.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Trace a signal path end to end across PipeWire, Dante, and Focusrite.
+    ///
+    /// Accepts a configured name, canonical address, `channel@device`, or
+    /// PipeWire application stream name.
+    Trace {
+        /// Name, canonical address, `channel@device`, or PipeWire stream name.
+        target: String,
+        /// Trace only this machine, not the hosts in `xlr hosts`.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Print the agent workflow, canonical address grammar, command reference,
+    /// and local names/guardrails in one call.
+    AgentGuide,
     /// Serve this host's hardware to paired machines.
     ///
     /// Other machines add this one with `xlr hosts add`, then you approve
@@ -223,6 +247,16 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Command::Focusrite(command) = &cli.command {
         return run_focusrite(cli, command);
     }
+    if matches!(&cli.command, Command::AgentGuide) {
+        let config = config::Config::load()?;
+        let doc = guide::build(&config);
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        } else {
+            print!("{}", doc.render());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(message) = run_pairing(&cli.command, cli.json)? {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
@@ -251,6 +285,36 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Check { local } => {
+            let home = if local { None } else { config::home() };
+            let status = studio::read(|| setup::read(&options, &config), home.as_deref());
+            let report = check::evaluate(&status);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render());
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Trace { ref target, local } => {
+            let home = if local { None } else { config::home() };
+            let status = studio::read(|| setup::read(&options, &config), home.as_deref());
+            let traced = trace::run(&status, target)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&traced)?);
+            } else {
+                print!("{}", traced.render());
+            }
+            Ok(if traced.problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Command::Names => {
             let checks = setup::check_names(&config, &setup::read(&options, &config));
@@ -301,6 +365,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Focusrite(_)
+        | Command::AgentGuide
         | Command::Id
         | Command::Pair { .. }
         | Command::Hosts { .. }
