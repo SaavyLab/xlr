@@ -119,6 +119,21 @@ pub fn build(config: &Config) -> AgentGuide {
                 mutates: false,
             },
             CommandDoc {
+                command: "xlr snapshot <scene> [--description <text>] [--local] [--json]",
+                purpose: "Save current Dante routes and per-host PipeWire defaults to a TOML scene",
+                mutates: false,
+            },
+            CommandDoc {
+                command: "xlr apply <scene> [--dry-run] [--local] [--json]",
+                purpose: "Preview or apply a TOML scene across Dante routes and PipeWire defaults",
+                mutates: true,
+            },
+            CommandDoc {
+                command: "xlr scenes [--json]",
+                purpose: "List saved scenes in `~/.config/xlr/scenes/`",
+                mutates: false,
+            },
+            CommandDoc {
                 command: "xlr names [--json]",
                 purpose: "Check local xlr.toml names against live hardware",
                 mutates: false,

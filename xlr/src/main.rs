@@ -17,6 +17,7 @@ mod pairing;
 mod pipewire;
 mod remote;
 mod route;
+mod scene;
 mod setup;
 mod studio;
 mod tls;
@@ -156,6 +157,35 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Save the current studio routing and defaults to a TOML scene file.
+    ///
+    /// Pass a scene name (saved to `~/.config/xlr/scenes/<name>.toml`) or an
+    /// explicit `.toml` path.
+    Snapshot {
+        /// Scene name or `.toml` file path.
+        scene: String,
+        /// Optional description stored in the scene file.
+        #[arg(long)]
+        description: Option<String>,
+        /// Snapshot only this machine, not paired hosts.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Apply a saved TOML scene across Dante routes and PipeWire defaults.
+    ///
+    /// Use `--dry-run` to preview the exact diff before changing anything.
+    Apply {
+        /// Scene name or `.toml` file path.
+        scene: String,
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply only local changes; skip remote hosts in the scene.
+        #[arg(long)]
+        local: bool,
+    },
+    /// List saved scenes in `~/.config/xlr/scenes/`.
+    Scenes,
     /// Focusrite interfaces connected to this machine over USB.
     #[command(subcommand)]
     Focusrite(FocusriteCommand),
@@ -195,13 +225,13 @@ enum Command {
     },
     /// Print this machine's name and identity fingerprint.
     Id,
-    /// Hosts this machine reads from. Lists them, with pairing state, when
-    /// given no subcommand.
+    /// Paired hosts this machine talks to. Lists them, with pairing state,
+    /// when given no subcommand.
     Hosts {
         #[command(subcommand)]
         command: Option<HostsCommand>,
     },
-    /// Machines allowed to read this host. Lists approved and pending peers
+    /// Machines allowed to access this host. Lists approved and pending peers
     /// when given no subcommand.
     Peers {
         #[command(subcommand)]
@@ -311,6 +341,16 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(&cli.command, Command::Scenes) {
+        let home = remote::home()?;
+        let summaries = scene::list(&home)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&summaries)?);
+        } else {
+            print!("{}", scene::render_list(&summaries, ui));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(message) = run_pairing(&cli.command, cli.json, ui)? {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
@@ -410,11 +450,60 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Command::Focusrite(_)
         | Command::AgentGuide
         | Command::History { .. }
+        | Command::Scenes
         | Command::Id
         | Command::Pair { .. }
         | Command::Hosts { .. }
         | Command::Peers { .. } => {
             unreachable!("handled above")
+        }
+        Command::Snapshot {
+            ref scene,
+            ref description,
+            local,
+        } => {
+            let home = remote::home()?;
+            let status = studio::read(
+                || setup::read(&options, &config),
+                if local { None } else { Some(home.as_path()) },
+            );
+            let report = scene::snapshot(&status, &home, scene, description.clone())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_styled(ui));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Apply {
+            ref scene,
+            dry_run,
+            local,
+        } => {
+            let home = remote::home()?;
+            let status = studio::read(
+                || setup::read(&options, &config),
+                if local { None } else { Some(home.as_path()) },
+            );
+            let report = scene::apply(
+                &config,
+                &home,
+                &options,
+                Some(&status),
+                scene,
+                dry_run,
+                local,
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_styled(ui));
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Command::Route {
             ref receiver,

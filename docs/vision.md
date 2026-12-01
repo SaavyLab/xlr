@@ -165,13 +165,14 @@ agent knows when to look past it.
 2. ~~PipeWire read backend.~~ Done.
 3. ~~`xlr serve` with key-pinned trust and pairing; multi-host `status`,
    read-only.~~ Done. `xlr pair` pairs both directions with one approval.
-4. Daemon and trust hardening: locked atomic trust files, bounded server
-   concurrency, advertised host addresses for pairing, host/peer management,
-   and always-on service definitions.
-5. Remote control role, restore-on-failure, per-host journal and `undo`,
-   host-enforced guardrails, and PipeWire default/link writes.
-6. Intent (`note`, `expect`), `xlr check`, scenes (`snapshot`/`apply`),
-   `xlr trace`, and `xlr agent-guide`.
+4. ~~Daemon and trust hardening: locked atomic trust files, bounded server
+   concurrency, advertised host addresses for pairing, and host/peer
+   management.~~ Done (always-on systemd/launchd service definitions next).
+5. ~~Remote control role, restore-on-failure, per-host journal and `undo`,
+   host-enforced guardrails, and PipeWire default writes.~~ Done (PipeWire
+   link writes when needed).
+6. ~~Intent (`note`, `expect`), `xlr check`, scenes (`snapshot`/`apply`/
+   `scenes`), `xlr trace`, and `xlr agent-guide`.~~ Done.
 7. `xlr-interface`: vendor USB control protocol and backend for
    `audio-interface` (full state, meters, clock/PD telemetry, auto-gain,
    selftest, OLED status board, DFU).
