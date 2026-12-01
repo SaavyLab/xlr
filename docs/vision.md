@@ -78,11 +78,13 @@ Tailscale and other overlays are welcome but never required.
 | Backend | Reach | Status |
 |---|---|---|
 | Dante | network (ARC over UDP, mDNS) | discovery, channels, subscriptions read and write (Via and hardware forms) |
-| Focusrite | USB vendor control interface | Scarlett 18i20 3rd Gen switches, read-only |
-| PipeWire | local audio server | graph read (endpoints, defaults, streams); links and defaults next |
+| Custom desk interface (`xlr-interface`) | USB vendor control interface (RP2350) | planned; co-designed with `audio-interface` (no front-panel knobs, full API control, meters, clock/PD telemetry, OLED status, DFU) |
+| Focusrite | USB vendor control interface | Scarlett 18i20 3rd Gen switches, read-only; scoped to whole-house control once the desk interface replaces it |
+| PipeWire | local audio server | graph read (endpoints, defaults, streams); defaults and links next |
 
-Each backend crate (`xlr-dante`, `xlr-focusrite`, …) is a standalone library
-with no knowledge of the CLI, daemons, or other backends.
+Each backend crate (`xlr-dante`, `xlr-focusrite`, `xlr-pipewire`,
+`xlr-interface`) lives in this workspace as a standalone library with no
+knowledge of the CLI, daemons, or other backends.
 
 ## Addresses and names
 
@@ -93,6 +95,8 @@ dante/<device>/rx/<channel>      dante/AVIOUSBC-0563aa/rx/Left
 dante/<device>/tx/<channel>      dante/saavys-Mac-mini/tx/Scarlett 18i20:Channel 9
 focusrite/<device>/input/<n>     focusrite/scarlett/input/1
 focusrite/<device>/monitor       focusrite/scarlett/monitor
+interface/<device>/input/<n>     interface/desk/input/1
+interface/<device>/output/<name> interface/desk/output/phones1
 pipewire/sink/<node>             pipewire/sink/alsa_output.usb-Audinate…
 pipewire/source/<node>           pipewire/source/alsa_input.usb-Audinate…
 ```
@@ -145,6 +149,11 @@ agent knows when to look past it.
 ## Agent interface
 
 - Stable JSON (`--json`) for every command and meaningful exit codes.
+- Self-describing state: controllable fields report their value, legal range
+  or step size, and any active hardware interlock (for example, phantom power
+  blocked while a TRS plug is inserted).
+- Transitions that take hardware time (such as a 1 s stepped preamp gain ramp)
+  report `target` and `actual` separately instead of failing verification.
 - Unavailable (expected) is distinguished from error (unexpected).
 - `xlr agent-guide` prints the vocabulary, the JSON shapes, and the safe
   workflow (status → plan → apply → verify) in one call.
@@ -156,12 +165,18 @@ agent knows when to look past it.
 2. ~~PipeWire read backend.~~ Done.
 3. ~~`xlr serve` with key-pinned trust and pairing; multi-host `status`,
    read-only.~~ Done. `xlr pair` pairs both directions with one approval.
-4. Remote control role; snapshot, apply, and undo; host-enforced guardrails.
-5. Intent (`note`, `expect`) and `xlr check`.
-6. Trace (starting with the Scarlett routing matrix), meters, clocking, and
-   `xlr agent-guide`.
-
-Scarlett writes can land once the read path is confirmed on hardware.
+4. Daemon and trust hardening: locked atomic trust files, bounded server
+   concurrency, advertised host addresses for pairing, host/peer management,
+   and always-on service definitions.
+5. Remote control role, restore-on-failure, per-host journal and `undo`,
+   host-enforced guardrails, and PipeWire default/link writes.
+6. Intent (`note`, `expect`), `xlr check`, scenes (`snapshot`/`apply`),
+   `xlr trace`, and `xlr agent-guide`.
+7. `xlr-interface`: vendor USB control protocol and backend for
+   `audio-interface` (full state, meters, clock/PD telemetry, auto-gain,
+   selftest, OLED status board, DFU).
+8. Whole-house Focusrite: scoped Scarlett switch writes and scenes once the
+   18i20 moves off the desk.
 
 ## Non-goals
 
