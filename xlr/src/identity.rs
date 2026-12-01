@@ -114,7 +114,7 @@ fn create(dir: &Path, cert_path: &Path, key_path: &Path) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", cert_path.display()))
 }
 
-/// Writes a file readable only by its owner.
+/// Writes a file readable only by its owner and flushes it to disk.
 pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -122,7 +122,10 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options
         .open(path)
-        .and_then(|mut file| file.write_all(contents))
+        .and_then(|mut file| {
+            file.write_all(contents)?;
+            file.sync_all()
+        })
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 

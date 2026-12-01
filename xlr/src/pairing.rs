@@ -1,58 +1,151 @@
-//! `xlr id`, `xlr hosts`, and `xlr peers`: identity and pairing.
+//! `xlr id`, `xlr hosts`, `xlr peers`, and `xlr pair`: identity and pairing.
 
 use crate::{
+    config,
     identity::{Fingerprint, Identity, pairing_code},
     remote::{self, Request},
     trust::{Host, Hosts, Peer, Peers, Role},
 };
+use serde::Serialize;
 use std::path::Path;
 
-pub fn id(home: &Path) -> Result<String, String> {
-    let identity = Identity::load_or_create(home)?;
-    Ok(format!(
-        "{}  ({})\nfingerprint {}",
-        remote::hostname(),
-        identity.fingerprint.short(),
-        identity.fingerprint
-    ))
+#[derive(Serialize)]
+pub struct IdInfo {
+    pub name: String,
+    pub short: String,
+    pub fingerprint: String,
 }
 
-pub fn list_hosts(home: &Path) -> Result<String, String> {
+#[derive(Serialize)]
+pub struct HostEntry {
+    pub name: String,
+    pub address: String,
+    pub fingerprint: String,
+    pub short: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PeersList {
+    pub approved: Vec<ApprovedPeer>,
+    pub pending: Vec<PendingPeer>,
+}
+
+#[derive(Serialize)]
+pub struct ApprovedPeer {
+    pub name: String,
+    pub fingerprint: String,
+    pub short: String,
+    pub role: Role,
+}
+
+#[derive(Serialize)]
+pub struct PendingPeer {
+    pub name: String,
+    pub fingerprint: String,
+    pub short: String,
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub requested_at: u64,
+}
+
+pub fn id_info(home: &Path) -> Result<IdInfo, String> {
+    let identity = Identity::load_or_create(home)?;
+    Ok(IdInfo {
+        name: remote::hostname(),
+        short: identity.fingerprint.short(),
+        fingerprint: identity.fingerprint.to_string(),
+    })
+}
+
+pub fn render_id(info: &IdInfo) -> String {
+    format!(
+        "{}  ({})\nfingerprint {}",
+        info.name, info.short, info.fingerprint
+    )
+}
+
+pub fn list_hosts_data(home: &Path) -> Result<Vec<HostEntry>, String> {
     let hosts = Hosts::load(home)?;
     if hosts.hosts.is_empty() {
-        return Ok("No hosts. Add one with `xlr hosts add <name> <address>`.".to_owned());
+        return Ok(Vec::new());
     }
     let identity = Identity::load_or_create(home)?;
-    let mut lines = Vec::new();
+    let mut entries = Vec::with_capacity(hosts.hosts.len());
     for (name, host) in &hosts.hosts {
         let pinned = Fingerprint::parse(&host.fingerprint)?;
-        let state = match remote::call(
+        let (state, role, code, detail) = match remote::call(
             &identity,
             &host.address,
             Some(pinned.clone()),
             &Request::Hello {
                 name: remote::hostname(),
                 serve_port: None,
+                serve_address: None,
             },
         ) {
             Ok((response, _)) => match (response.result, response.error) {
-                (Some(result), _) => format!("paired ({})", result["role"].as_str().unwrap_or("?")),
-                (_, Some(error)) if error.kind == "pairing-required" => format!(
-                    "awaiting approval: on {name}, run `xlr peers approve {}`",
-                    error.code.unwrap_or_default().replace(' ', "")
+                (Some(result), _) => (
+                    "paired",
+                    Some(result["role"].as_str().unwrap_or("?").to_owned()),
+                    None,
+                    None,
                 ),
-                (_, Some(error)) => format!("error: {}", error.message),
-                _ => "error: empty response".to_owned(),
+                (_, Some(error)) if error.kind == "pairing-required" => {
+                    ("pending", None, error.code, None)
+                }
+                (_, Some(error)) => ("error", None, None, Some(error.message)),
+                _ => ("error", None, None, Some("empty response".to_owned())),
             },
-            Err(error) => format!("unreachable: {error}"),
+            Err(error) => ("unreachable", None, None, Some(error)),
         };
-        lines.push(format!(
-            "{name}  {}  {}  {state}",
-            host.address,
-            pinned.short()
-        ));
+        entries.push(HostEntry {
+            name: name.clone(),
+            address: host.address.clone(),
+            fingerprint: host.fingerprint.clone(),
+            short: pinned.short(),
+            state,
+            role,
+            code,
+            detail,
+        });
     }
-    Ok(lines.join("\n"))
+    Ok(entries)
+}
+
+pub fn render_hosts(entries: &[HostEntry]) -> String {
+    if entries.is_empty() {
+        return "No hosts. Add one with `xlr hosts add <address>`.".to_owned();
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let status = match entry.state {
+                "paired" => format!("paired ({})", entry.role.as_deref().unwrap_or("?")),
+                "pending" => format!(
+                    "awaiting approval: on {}, run `xlr peers approve {}`",
+                    entry.name,
+                    entry.code.as_deref().unwrap_or_default().replace(' ', "")
+                ),
+                "unreachable" => {
+                    format!("unreachable: {}", entry.detail.as_deref().unwrap_or("?"))
+                }
+                _ => format!("error: {}", entry.detail.as_deref().unwrap_or("?")),
+            };
+            format!(
+                "{}  {}  {}  {status}",
+                entry.name, entry.address, entry.short
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// One-way: this machine reads the host.
@@ -73,9 +166,33 @@ pub fn pair(
     address: &str,
     fingerprint: Option<&str>,
     port: u16,
+    advertise: Option<&str>,
     grant: Role,
 ) -> Result<String, String> {
-    connect(home, name, address, fingerprint, Some((port, grant)))
+    let advertised = match advertise {
+        Some(raw) => Some(remote::validate_address(raw, port)?),
+        None => config::host_address()
+            .as_deref()
+            .map(|raw| remote::validate_address(raw, port))
+            .transpose()?,
+    };
+    connect(
+        home,
+        name,
+        address,
+        fingerprint,
+        Some(Mutual {
+            port,
+            advertise: advertised,
+            grant,
+        }),
+    )
+}
+
+struct Mutual {
+    port: u16,
+    advertise: Option<String>,
+    grant: Role,
 }
 
 fn connect(
@@ -83,19 +200,24 @@ fn connect(
     name: Option<&str>,
     address: &str,
     fingerprint: Option<&str>,
-    mutual: Option<(u16, Role)>,
+    mutual: Option<Mutual>,
 ) -> Result<String, String> {
-    let mut hosts = Hosts::load(home)?;
     let identity = Identity::load_or_create(home)?;
     let pinned = fingerprint.map(Fingerprint::parse).transpose()?;
-    let address = remote::with_default_port(address);
+    let address = remote::validate_address(address, remote::DEFAULT_PORT)?;
+    let (serve_port, serve_address) = match &mutual {
+        Some(mutual) if mutual.advertise.is_some() => (None, mutual.advertise.clone()),
+        Some(mutual) => (Some(mutual.port), None),
+        None => (None, None),
+    };
     let (response, seen) = remote::call(
         &identity,
         &address,
         pinned,
         &Request::Hello {
             name: remote::hostname(),
-            serve_port: mutual.map(|(port, _)| port),
+            serve_port,
+            serve_address,
         },
     )?;
     // The host's own name, unless the caller chose an alias.
@@ -104,12 +226,6 @@ fn connect(
         (None, Some(announced)) => announced.to_owned(),
         (None, None) => return Err("the host did not announce a name; pass --as <name>".to_owned()),
     };
-    let name = name.as_str();
-    if hosts.hosts.contains_key(name) {
-        return Err(format!(
-            "host `{name}` already exists; remove it first with `xlr hosts remove {name}`"
-        ));
-    }
 
     // Verify before trusting anything: nothing is saved until the host's
     // pairing code matches the one computed here.
@@ -141,28 +257,41 @@ fn connect(
         _ => return Err("empty response".to_owned()),
     };
 
-    hosts.hosts.insert(
-        name.to_owned(),
-        Host {
-            address: address.clone(),
-            fingerprint: seen.to_string(),
-        },
-    );
-    hosts.save(home)?;
-    let mut message = format!("Pinned {name} at {address} as {}.", seen.short());
-    if let Some((_, grant)) = mutual {
-        let mut peers = Peers::load(home)?;
-        peers.approved.insert(
-            seen.to_string(),
-            Peer {
-                name: name.to_owned(),
-                role: grant,
+    Hosts::update(home, |hosts| {
+        if hosts.hosts.contains_key(&name) {
+            return Err(format!(
+                "host `{name}` already exists; remove it first with `xlr hosts remove {name}`"
+            ));
+        }
+        hosts.hosts.insert(
+            name.clone(),
+            Host {
+                address: address.clone(),
+                fingerprint: seen.to_string(),
             },
         );
-        peers.pending.remove(seen.as_str());
-        peers.save(home)?;
+        Ok(())
+    })?;
+    let mut message = format!("Pinned {name} at {address} as {}.", seen.short());
+    if let Some(mutual) = mutual {
+        let grant = mutual.grant;
+        Peers::update(home, |peers| {
+            peers.approved.insert(
+                seen.to_string(),
+                Peer {
+                    name: name.clone(),
+                    role: grant,
+                },
+            );
+            peers.pending.remove(seen.as_str());
+            Ok(())
+        })?;
         message.push_str(&format!(
-            " It may read this machine ({}).",
+            " It may {} this machine ({}).",
+            match grant {
+                Role::Read => "read",
+                Role::Control => "control",
+            },
             format!("{grant:?}").to_lowercase()
         ));
     }
@@ -170,44 +299,87 @@ fn connect(
     Ok(message)
 }
 
+pub fn set_host_address(home: &Path, name: &str, address: &str) -> Result<String, String> {
+    let validated = remote::validate_address(address, remote::DEFAULT_PORT)?;
+    let previous = Hosts::update(home, |hosts| hosts.set_address(name, validated.clone()))?;
+    Ok(format!(
+        "Updated {name} address: {previous} -> {validated}."
+    ))
+}
+
 pub fn remove_host(home: &Path, name: &str) -> Result<String, String> {
-    let mut hosts = Hosts::load(home)?;
-    hosts
-        .hosts
-        .remove(name)
-        .ok_or_else(|| format!("no host named `{name}`"))?;
-    hosts.save(home)?;
+    Hosts::update(home, |hosts| {
+        hosts
+            .hosts
+            .remove(name)
+            .ok_or_else(|| format!("no host named `{name}`"))?;
+        Ok(())
+    })?;
     Ok(format!("Removed {name}."))
 }
 
-pub fn list_peers(home: &Path) -> Result<String, String> {
+pub fn list_peers_data(home: &Path) -> Result<PeersList, String> {
     let peers = Peers::load(home)?;
+    let approved = peers
+        .approved
+        .into_iter()
+        .map(|(fingerprint, peer)| {
+            let short = Fingerprint::parse(&fingerprint)
+                .map_or_else(|_| fingerprint.clone(), |f| f.short());
+            ApprovedPeer {
+                name: peer.name,
+                fingerprint,
+                short,
+                role: peer.role,
+            }
+        })
+        .collect();
+    let pending = peers
+        .pending
+        .into_iter()
+        .map(|(fingerprint, pending)| {
+            let short = Fingerprint::parse(&fingerprint)
+                .map_or_else(|_| fingerprint.clone(), |f| f.short());
+            PendingPeer {
+                name: pending.name,
+                fingerprint,
+                short,
+                code: pending.code,
+                address: pending.address,
+                requested_at: pending.requested_at,
+            }
+        })
+        .collect();
+    Ok(PeersList { approved, pending })
+}
+
+pub fn render_peers(list: &PeersList) -> String {
+    if list.approved.is_empty() && list.pending.is_empty() {
+        return "No peers. Another machine can request access with `xlr hosts add`.".to_owned();
+    }
     let mut lines = Vec::new();
-    if peers.approved.is_empty() && peers.pending.is_empty() {
-        return Ok("No peers. Another machine can request access with `xlr hosts add`.".to_owned());
-    }
-    for (fingerprint, peer) in &peers.approved {
-        let short =
-            Fingerprint::parse(fingerprint).map_or_else(|_| fingerprint.clone(), |f| f.short());
-        lines.push(format!("{}  {short}  {:?}", peer.name, peer.role).to_lowercase());
-    }
-    for (fingerprint, pending) in &peers.pending {
-        let short =
-            Fingerprint::parse(fingerprint).map_or_else(|_| fingerprint.clone(), |f| f.short());
+    for peer in &list.approved {
         lines.push(format!(
-            "{}  {short}  pending, code {}: approve with `xlr peers approve {}`",
+            "{}  {}  {}",
+            peer.name,
+            peer.short,
+            format!("{:?}", peer.role).to_lowercase()
+        ));
+    }
+    for pending in &list.pending {
+        lines.push(format!(
+            "{}  {}  pending, code {}: approve with `xlr peers approve {}`",
             pending.name,
+            pending.short,
             pending.code,
             pending.code.replace(' ', "")
         ));
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 pub fn approve(home: &Path, selector: &str, role: Role) -> Result<String, String> {
-    let mut peers = Peers::load(home)?;
-    let (fingerprint, pending) = peers.approve(selector, role)?;
-    peers.save(home)?;
+    let (fingerprint, pending) = Peers::update(home, |peers| peers.approve(selector, role))?;
     let short =
         Fingerprint::parse(&fingerprint).map_or_else(|_| fingerprint.clone(), |f| f.short());
     let name = &pending.name;
@@ -217,59 +389,54 @@ pub fn approve(home: &Path, selector: &str, role: Role) -> Result<String, String
     );
     // A mutual request (from `xlr pair`): read the requester back.
     if let Some(address) = pending.address {
-        let mut hosts = Hosts::load(home)?;
-        match hosts.hosts.get(name) {
-            Some(host) if host.fingerprint != fingerprint => message.push_str(&format!(
-                " A different host is already named {name} here, so it was not added back; \
-                 remove it and run `xlr hosts add {name} {address}` to read it."
-            )),
+        let added = Hosts::update(home, |hosts| match hosts.hosts.get(name) {
+            Some(host) if host.fingerprint != fingerprint => Ok(false),
             _ => {
                 hosts.hosts.insert(
                     name.clone(),
                     Host {
                         address: address.clone(),
-                        fingerprint,
+                        fingerprint: fingerprint.clone(),
                     },
                 );
-                hosts.save(home)?;
-                message.push_str(&format!(
-                    " Added {name} at {address} as a host: {} ⇄ {name} paired.",
-                    remote::hostname()
-                ));
+                Ok(true)
             }
+        })?;
+        if added {
+            message.push_str(&format!(
+                " Added {name} at {address} as a host: {} ⇄ {name} paired.",
+                remote::hostname()
+            ));
+        } else {
+            message.push_str(&format!(
+                " A different host is already named {name} here, so it was not added back; \
+                 remove it and run `xlr hosts add {address} --as {name}` to read it."
+            ));
         }
     }
     Ok(message)
 }
 
+pub fn set_peer_role(home: &Path, selector: &str, role: Role) -> Result<String, String> {
+    let (fingerprint, peer) = Peers::update(home, |peers| peers.set_role(selector, role))?;
+    let short =
+        Fingerprint::parse(&fingerprint).map_or_else(|_| fingerprint.clone(), |f| f.short());
+    Ok(format!(
+        "Updated {} ({short}) to {}.",
+        peer.name,
+        format!("{role:?}").to_lowercase()
+    ))
+}
+
 pub fn remove_peer(home: &Path, selector: &str) -> Result<String, String> {
-    let mut peers = Peers::load(home)?;
-    let wanted = selector.replace('-', "").to_ascii_lowercase();
-    let matches: Vec<String> = peers
-        .approved
-        .iter()
-        .filter(|(fingerprint, peer)| {
-            peer.name == selector || (wanted.len() >= 8 && fingerprint.starts_with(&wanted))
-        })
-        .map(|(fingerprint, _)| fingerprint.clone())
-        .collect();
-    match matches.as_slice() {
-        [one] => {
-            let peer = peers.approved.remove(one).expect("matched");
-            peers.save(home)?;
-            Ok(format!("Removed {}.", peer.name))
-        }
-        [] => Err(format!("no approved peer matches `{selector}`")),
-        _ => Err(format!(
-            "`{selector}` matches several peers; use a fingerprint prefix"
-        )),
-    }
+    let (_, peer) = Peers::update(home, |peers| peers.remove(selector))?;
+    Ok(format!("Removed {}.", peer.name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, thread, time::Duration};
+    use std::{net::TcpListener, thread};
 
     #[test]
     fn one_approval_pairs_both_directions() {
@@ -281,12 +448,10 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        drop(listener);
         let serve_home = host_home.clone();
-        let serve_address = address.parse().unwrap();
         thread::spawn(move || {
-            remote::serve(
-                serve_address,
+            remote::serve_listener(
+                listener,
                 remote::Server {
                     home: serve_home,
                     identity: host_identity,
@@ -295,26 +460,22 @@ mod tests {
             )
         });
 
-        let message = (0..50)
-            .find_map(
-                |_| match pair(&client_home, None, &address, None, 9999, Role::Read) {
-                    Err(error) if error.contains("refused") => {
-                        thread::sleep(Duration::from_millis(20));
-                        None
-                    }
-                    other => Some(other),
-                },
-            )
-            .expect("server started")
-            .unwrap();
+        let message = pair(
+            &client_home,
+            None,
+            &address,
+            None,
+            9999,
+            Some("desktop.taildc0632.ts.net"),
+            Role::Read,
+        )
+        .unwrap();
         assert!(message.contains("xlr peers approve"), "{message}");
         // Named after what the host announced, since no alias was given.
         let client_hosts = Hosts::load(&client_home).unwrap();
         assert_eq!(client_hosts.hosts.len(), 1);
-        assert_eq!(
-            client_hosts.hosts.keys().next().map(String::as_str),
-            Some(crate::config::host_name().as_str())
-        );
+        let host_name = client_hosts.hosts.keys().next().unwrap().clone();
+        assert_eq!(host_name, crate::config::host_name());
 
         // Before approval: the client already trusts the host, not vice versa.
         let client_peers = Peers::load(&client_home).unwrap();
@@ -334,8 +495,28 @@ mod tests {
         );
         let host_hosts = Hosts::load(&host_home).unwrap();
         let (_, back) = host_hosts.hosts.iter().next().expect("client added back");
-        assert_eq!(back.address, "127.0.0.1:9999");
+        assert_eq!(back.address, "desktop.taildc0632.ts.net:9999");
         assert_eq!(back.fingerprint, client_fingerprint.to_string());
+
+        // Host address update preserves pinned fingerprint.
+        let updated = set_host_address(&client_home, &host_name, "mac-mini.local").unwrap();
+        assert!(updated.contains("mac-mini.local:7373"), "{updated}");
+        let refreshed = Hosts::load(&client_home).unwrap();
+        assert_eq!(refreshed.hosts[&host_name].address, "mac-mini.local:7373");
+        assert_eq!(
+            refreshed.hosts[&host_name].fingerprint,
+            host_fingerprint.to_string()
+        );
+
+        // Peer role can be promoted without re-pairing.
+        let promoted =
+            set_peer_role(&host_home, &client_fingerprint.as_str()[..8], Role::Control).unwrap();
+        assert!(promoted.contains("control"), "{promoted}");
+        assert_eq!(
+            Peers::load(&host_home).unwrap().role(&client_fingerprint),
+            Some(Role::Control)
+        );
+
         std::fs::remove_dir_all(base).unwrap();
     }
 }

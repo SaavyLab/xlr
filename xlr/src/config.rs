@@ -32,6 +32,10 @@ struct HostSection {
     /// hostname, lowercased, without `.local`.
     #[serde(default)]
     name: Option<String>,
+    /// Address other machines should use to reach this host's `xlr serve`
+    /// during mutual pairing (`xlr pair`), e.g. `desktop.taildc0632.ts.net`.
+    #[serde(default)]
+    address: Option<String>,
     /// Dante devices attached to this host (for example a USB Dante adapter),
     /// as `dante/<device or alias>`.
     #[serde(default)]
@@ -61,6 +65,8 @@ pub struct Config {
     pub owned_dante: Vec<String>,
     /// From `[host] name`.
     pub host_name: Option<String>,
+    /// From `[host] address`.
+    pub host_address: Option<String>,
 }
 
 impl Config {
@@ -101,6 +107,7 @@ impl Config {
             names: BTreeMap::new(),
             owned_dante: Vec::new(),
             host_name: None,
+            host_address: None,
         };
         if let Some(name) = &file.host.name {
             if name.is_empty() || name.contains(['/', '@']) || name.contains(char::is_whitespace) {
@@ -109,6 +116,20 @@ impl Config {
                 ));
             }
             config.host_name = Some(name.clone());
+        }
+        if let Some(address) = &file.host.address {
+            let trimmed = address.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 253
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(format!(
+                    "[host] address `{address}` must be a non-empty host or host:port without whitespace"
+                ));
+            }
+            config.host_address = Some(trimmed.to_owned());
         }
         for owned in &file.host.owns {
             let device = owned
@@ -167,6 +188,11 @@ pub fn host_name() -> String {
         .ok()
         .and_then(|config| config.host_name)
         .unwrap_or_else(default_host_name)
+}
+
+/// This host's configured serve address (`[host] address`), if set.
+pub fn host_address() -> Option<String> {
+    Config::load().ok().and_then(|config| config.host_address)
 }
 
 fn default_host_name() -> String {
@@ -248,6 +274,21 @@ mod tests {
         for bad in ["\"\"", "\"a b\"", "\"a/b\""] {
             assert!(
                 Config::parse(&format!("[host]\nname = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_address_is_validated() {
+        let config = Config::parse("[host]\naddress = \"desktop.taildc0632.ts.net:7373\"").unwrap();
+        assert_eq!(
+            config.host_address.as_deref(),
+            Some("desktop.taildc0632.ts.net:7373")
+        );
+        for bad in ["\"\"", "\"   \"", "\"bad host\""] {
+            assert!(
+                Config::parse(&format!("[host]\naddress = {bad}")).is_err(),
                 "{bad}"
             );
         }

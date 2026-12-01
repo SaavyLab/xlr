@@ -85,6 +85,10 @@ enum Command {
         /// The port this machine's `xlr serve` listens on.
         #[arg(long, default_value_t = remote::DEFAULT_PORT)]
         port: u16,
+        /// Stable address the host should use to reach this machine back
+        /// (defaults to `[host] address` in xlr.toml, or the socket IP).
+        #[arg(long)]
+        advertise: Option<String>,
         /// What the host may do on this machine.
         #[arg(long, value_enum, default_value_t = RoleArg::Read)]
         grant: RoleArg,
@@ -154,6 +158,13 @@ enum HostsCommand {
         #[arg(long)]
         fingerprint: Option<String>,
     },
+    /// Update a host's address while keeping its pinned fingerprint.
+    SetAddress {
+        /// The known host's name.
+        name: String,
+        /// Its new address, e.g. `desktop.taildc0632.ts.net`.
+        address: String,
+    },
     /// Forget a host.
     Remove { name: String },
 }
@@ -166,6 +177,14 @@ enum PeersCommand {
         selector: String,
         /// What the peer may do.
         #[arg(long, value_enum, default_value_t = RoleArg::Read)]
+        role: RoleArg,
+    },
+    /// Change an approved peer's role.
+    Role {
+        /// The peer's name or a fingerprint prefix of 8+ digits.
+        selector: String,
+        /// The new role to grant.
+        #[arg(value_enum)]
         role: RoleArg,
     },
     /// Revoke an approved peer by name or fingerprint prefix.
@@ -204,7 +223,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Command::Focusrite(command) = &cli.command {
         return run_focusrite(cli, command);
     }
-    if let Some(message) = run_pairing(&cli.command)? {
+    if let Some(message) = run_pairing(&cli.command, cli.json)? {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
     }
@@ -340,15 +359,23 @@ fn run_focusrite(
 }
 
 /// Runs identity and pairing commands, which need no network options.
-fn run_pairing(command: &Command) -> Result<Option<String>, String> {
+fn run_pairing(command: &Command, json: bool) -> Result<Option<String>, String> {
     let home = || remote::home();
     Ok(Some(match command {
-        Command::Id => pairing::id(&home()?)?,
+        Command::Id => {
+            let info = pairing::id_info(&home()?)?;
+            if json {
+                to_json(&info)?
+            } else {
+                pairing::render_id(&info)
+            }
+        }
         Command::Pair {
             address,
             alias,
             fingerprint,
             port,
+            advertise,
             grant,
         } => pairing::pair(
             &home()?,
@@ -356,27 +383,53 @@ fn run_pairing(command: &Command) -> Result<Option<String>, String> {
             address,
             fingerprint.as_deref(),
             *port,
+            advertise.as_deref(),
             role(*grant),
         )?,
         Command::Hosts { command } => match command {
-            None => pairing::list_hosts(&home()?)?,
+            None => {
+                let entries = pairing::list_hosts_data(&home()?)?;
+                if json {
+                    to_json(&entries)?
+                } else {
+                    pairing::render_hosts(&entries)
+                }
+            }
             Some(HostsCommand::Add {
                 address,
                 alias,
                 fingerprint,
             }) => pairing::add_host(&home()?, alias.as_deref(), address, fingerprint.as_deref())?,
+            Some(HostsCommand::SetAddress { name, address }) => {
+                pairing::set_host_address(&home()?, name, address)?
+            }
             Some(HostsCommand::Remove { name }) => pairing::remove_host(&home()?, name)?,
         },
         Command::Peers { command } => match command {
-            None => pairing::list_peers(&home()?)?,
+            None => {
+                let peers = pairing::list_peers_data(&home()?)?;
+                if json {
+                    to_json(&peers)?
+                } else {
+                    pairing::render_peers(&peers)
+                }
+            }
             Some(PeersCommand::Approve {
                 selector,
                 role: granted,
             }) => pairing::approve(&home()?, selector, role(*granted))?,
+            Some(PeersCommand::Role {
+                selector,
+                role: granted,
+            }) => pairing::set_peer_role(&home()?, selector, role(*granted))?,
             Some(PeersCommand::Remove { selector }) => pairing::remove_peer(&home()?, selector)?,
         },
         _ => return Ok(None),
     }))
+}
+
+fn to_json(value: &impl serde::Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|error| error.to_string())
 }
 
 fn role(arg: RoleArg) -> trust::Role {
