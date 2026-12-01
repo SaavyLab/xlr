@@ -135,6 +135,10 @@ impl Peers {
     }
 
     /// Records (or refreshes) a pairing request.
+    ///
+    /// A follow-up unauthenticated request (such as `status`) may arrive
+    /// without a name or callback address; preserve any values already
+    /// recorded by an earlier `hello`.
     pub fn request(
         &mut self,
         fingerprint: &Fingerprint,
@@ -142,10 +146,20 @@ impl Peers {
         code: String,
         address: Option<String>,
     ) {
+        let previous = self.pending.get(fingerprint.as_str());
+        let name = if name.is_empty() {
+            previous
+                .map(|p| p.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "(unnamed)".to_owned())
+        } else {
+            name.to_owned()
+        };
+        let address = address.or_else(|| previous.and_then(|p| p.address.clone()));
         self.pending.insert(
             fingerprint.to_string(),
             Pending {
-                name: name.to_owned(),
+                name,
                 code,
                 address,
                 requested_at: now(),

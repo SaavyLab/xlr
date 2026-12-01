@@ -99,9 +99,24 @@ pub fn build(config: &Config) -> AgentGuide {
                 mutates: false,
             },
             CommandDoc {
-                command: "xlr route <receiver> <source> [--dry-run] [--json]",
-                purpose: "Change one Dante receiver subscription (or `--clear`), with read-back verification and restore-on-failure",
+                command: "xlr route <receiver> <source> [--host <h>] [--dry-run] [--json]",
+                purpose: "Change one Dante receiver subscription (or `--clear`), read-back verified and journaled",
                 mutates: true,
+            },
+            CommandDoc {
+                command: "xlr default <target> [--host <h>] [--dry-run] [--json]",
+                purpose: "Set the default PipeWire sink or source, read-back verified and journaled",
+                mutates: true,
+            },
+            CommandDoc {
+                command: "xlr undo [--host <h>] [--dry-run] [--json]",
+                purpose: "Revert the most recent journaled change on this host or a paired host",
+                mutates: true,
+            },
+            CommandDoc {
+                command: "xlr history [--limit <n>] [--json]",
+                purpose: "Show recent journaled changes on this host",
+                mutates: false,
             },
             CommandDoc {
                 command: "xlr names [--json]",

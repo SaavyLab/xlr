@@ -47,6 +47,25 @@ pub enum Request {
     },
     /// This host's view of its hardware.
     Status,
+    /// Change one Dante receiver subscription (requires `control` role).
+    Route {
+        receiver: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Change this host's default PipeWire sink or source (requires `control` role).
+    PipewireDefault {
+        target: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Revert the most recent unreverted journal entry on this host (requires `control` role).
+    Undo {
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -178,12 +197,19 @@ pub fn call(
     Ok((response, seen))
 }
 
+/// Callback for `Role::Control` mutations; receives the request and an audit
+/// actor string (`peer:<short-fingerprint>`).
+pub type ControlHandler = Box<dyn Fn(&Request, &str) -> Result<Value, String> + Send + Sync>;
+
 /// What a running server needs to answer requests.
 pub struct Server {
     pub home: PathBuf,
     pub identity: Identity,
     /// Answers `Status`. Called with the local hardware lock held.
     pub status: Box<dyn Fn() -> Result<Value, String> + Send + Sync>,
+    /// Answers `Route`, `PipewireDefault`, and `Undo`. Called with the local
+    /// hardware lock held only when the peer has `Role::Control`.
+    pub control: Option<ControlHandler>,
 }
 
 /// Accepts connections forever, bounding concurrent handler threads.
@@ -360,7 +386,10 @@ fn respond(
                     };
                     (name.as_str(), advertised)
                 }
-                Request::Status => ("(unnamed)", None),
+                Request::Status
+                | Request::Route { .. }
+                | Request::PipewireDefault { .. }
+                | Request::Undo { .. } => ("", None),
             };
             let code = pairing_code(&server.identity.fingerprint, client);
             match Peers::update(&server.home, |peers| {
@@ -396,6 +425,28 @@ fn respond(
                 }
             }
         },
+        Request::Route { .. } | Request::PipewireDefault { .. } | Request::Undo { .. } => {
+            if role != Role::Control {
+                return Response::error(
+                    "forbidden",
+                    "control role required; grant on this host with `xlr peers role <peer> control`",
+                    None,
+                );
+            }
+            let Some(handler) = &server.control else {
+                return Response::error(
+                    "failed",
+                    "control requests are not enabled on this server",
+                    None,
+                );
+            };
+            let actor = format!("peer:{}", client.short());
+            let _guard = hardware.lock().expect("not poisoned");
+            match handler(request, &actor) {
+                Ok(value) => Response::ok(value),
+                Err(error) => Response::error("failed", error, None),
+            }
+        }
     }
 }
 
@@ -481,6 +532,9 @@ mod tests {
                     home,
                     identity: server_identity,
                     status: Box::new(|| Ok(serde_json::json!({ "hello": "world" }))),
+                    control: Some(Box::new(|request, actor| {
+                        Ok(serde_json::json!({ "actor": actor, "request": request }))
+                    })),
                 },
             )
         });
@@ -530,8 +584,26 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let (status, _) = connect(Some(seen), Request::Status).unwrap();
+        let (status, _) = connect(Some(seen.clone()), Request::Status).unwrap();
         assert_eq!(status.result.unwrap()["hello"], "world");
+
+        // Read role is forbidden from issuing control requests.
+        let (forbidden, _) = connect(Some(seen.clone()), Request::Undo { dry_run: true }).unwrap();
+        assert_eq!(forbidden.error.unwrap().kind, "forbidden");
+
+        // Promoting to Control role unlocks control requests with actor attribution.
+        Peers::update(&server_home, |peers| {
+            peers.set_role("desk", Role::Control)?;
+            Ok(())
+        })
+        .unwrap();
+        let (allowed, _) = connect(Some(seen), Request::Undo { dry_run: true }).unwrap();
+        assert!(allowed.error.is_none());
+        let payload = allowed.result.unwrap();
+        assert_eq!(
+            payload["actor"].as_str(),
+            Some(format!("peer:{}", client.fingerprint.short()).as_str())
+        );
 
         let wrong = Fingerprint::of(b"someone else");
         let mismatch = connect(Some(wrong), Request::Status).unwrap_err();

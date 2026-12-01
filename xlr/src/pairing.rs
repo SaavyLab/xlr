@@ -516,6 +516,7 @@ mod tests {
                     home: serve_home,
                     identity: host_identity,
                     status: Box::new(|| Ok(serde_json::json!({}))),
+                    control: None,
                 },
             )
         });

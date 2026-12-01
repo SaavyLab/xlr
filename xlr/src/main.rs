@@ -6,10 +6,12 @@
 mod address;
 mod check;
 mod config;
+mod control;
 mod dante;
 mod focusrite;
 mod guide;
 mod identity;
+mod journal;
 mod network;
 mod pairing;
 mod pipewire;
@@ -117,9 +119,42 @@ enum Command {
         /// Remove the receiver's subscription instead.
         #[arg(long)]
         clear: bool,
+        /// Execute on a paired host instead of locally (requires `control` role).
+        #[arg(long)]
+        host: Option<String>,
         /// Show what would change without writing anything.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Set the default PipeWire output (sink) or input (source).
+    ///
+    /// Accepts a configured name (`desktop-out`), canonical address
+    /// (`pipewire/sink/<node>`), or active PipeWire node name. Verifies
+    /// read-back and journals the change for `xlr undo`.
+    Default {
+        /// Target sink or source name or address.
+        target: String,
+        /// Execute on a paired host instead of locally (requires `control` role).
+        #[arg(long)]
+        host: Option<String>,
+        /// Show what would change without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Revert the most recent change recorded in the host journal.
+    Undo {
+        /// Undo on a paired host instead of locally (requires `control` role).
+        #[arg(long)]
+        host: Option<String>,
+        /// Show what would be undone without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show recent changes recorded in this host's journal.
+    History {
+        /// Maximum number of entries to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Focusrite interfaces connected to this machine over USB.
     #[command(subcommand)]
@@ -266,6 +301,16 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::History { limit } = &cli.command {
+        let home = remote::home()?;
+        let entries = journal::recent(&home, *limit)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+        } else {
+            print!("{}", journal::render_history(&entries, ui));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(message) = run_pairing(&cli.command, cli.json, ui)? {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
@@ -344,6 +389,7 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Command::Serve { listen } => {
             let home = remote::home()?;
             let identity = identity::Identity::load_or_create(&home)?;
+            let control_home = home.clone();
             remote::serve(
                 listen,
                 remote::Server {
@@ -354,12 +400,16 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         serde_json::to_value(setup::read(&options, &config))
                             .map_err(|error| error.to_string())
                     }),
+                    control: Some(Box::new(move |request, actor| {
+                        control::serve_control(&options, &control_home, request, actor)
+                    })),
                 },
             )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Focusrite(_)
         | Command::AgentGuide
+        | Command::History { .. }
         | Command::Id
         | Command::Pair { .. }
         | Command::Hosts { .. }
@@ -370,9 +420,90 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             ref receiver,
             ref source,
             clear: _,
+            ref host,
             dry_run,
         } => {
-            let outcome = route::run(&options, &config, receiver, source.as_deref(), dry_run)?;
+            let outcome: route::Outcome = match host {
+                Some(host_name) => {
+                    let home = remote::home()?;
+                    control::call_remote(
+                        &home,
+                        host_name,
+                        &remote::Request::Route {
+                            receiver: receiver.clone(),
+                            source: source.clone(),
+                            dry_run,
+                        },
+                    )?
+                }
+                None => control::route_local(
+                    &options,
+                    &config,
+                    config::home().as_deref(),
+                    "local",
+                    receiver,
+                    source.as_deref(),
+                    dry_run,
+                )?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", outcome.render_styled(ui));
+            }
+            Ok(if outcome.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Default {
+            ref target,
+            ref host,
+            dry_run,
+        } => {
+            let outcome: pipewire::DefaultOutcome = match host {
+                Some(host_name) => {
+                    let home = remote::home()?;
+                    control::call_remote(
+                        &home,
+                        host_name,
+                        &remote::Request::PipewireDefault {
+                            target: target.clone(),
+                            dry_run,
+                        },
+                    )?
+                }
+                None => control::pipewire_default_local(
+                    &config,
+                    config::home().as_deref(),
+                    "local",
+                    target,
+                    dry_run,
+                )?,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!("{}", outcome.render_styled(ui));
+            }
+            Ok(if outcome.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Undo { ref host, dry_run } => {
+            let outcome: control::UndoOutcome = match host {
+                Some(host_name) => {
+                    let home = remote::home()?;
+                    control::call_remote(&home, host_name, &remote::Request::Undo { dry_run })?
+                }
+                None => {
+                    let home = remote::home()?;
+                    control::undo_local(&options, &config, &home, dry_run)?
+                }
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {

@@ -6,7 +6,7 @@ use crate::{
     dante::{self, Options, Source},
     ui::Palette,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{thread, time::Duration};
 use xlr_dante::{
     ArcClient, DeviceBrowser, DiscoveredDevice,
@@ -20,7 +20,7 @@ const PAGED_PROTOCOL: u16 = 0x2809;
 const READ_BACK_ATTEMPTS: u32 = 5;
 const READ_BACK_INTERVAL: Duration = Duration::from_millis(200);
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Outcome {
     pub device: String,
     pub receiver: ReceiverRef,
@@ -41,7 +41,7 @@ pub struct Outcome {
     pub ok: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct ReceiverRef {
     pub channel: u16,
     pub name: Option<String>,

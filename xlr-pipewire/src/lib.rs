@@ -1,4 +1,4 @@
-//! Read the PipeWire audio graph.
+//! Read and control the PipeWire audio graph.
 //!
 //! [`read`] runs `pw-dump` once and [`Graph::parse`] turns its JSON into a
 //! small audio-focused model: endpoints (sinks and sources), application
@@ -6,7 +6,8 @@
 //! manager's default sink and source. Everything else in the dump (MIDI,
 //! video, modules, clients) is ignored.
 //!
-//! This crate only reads; it never changes the graph.
+//! [`set_default`] updates the session manager's default sink or source via
+//! `wpctl set-default <id>`; callers should read back with [`read`] to verify.
 
 use serde_json::Value;
 use std::{
@@ -196,7 +197,31 @@ pub fn read() -> Result<Graph, PipewireError> {
     Graph::parse(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Why the graph could not be read.
+/// Sets the default PipeWire sink or source by node ID using `wpctl`.
+pub fn set_default(endpoint_id: u32) -> Result<(), PipewireError> {
+    let output = Command::new("wpctl")
+        .args(["set-default", &endpoint_id.to_string()])
+        .output()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                PipewireError::Write("wpctl is not installed (cannot change defaults)".to_owned())
+            } else {
+                PipewireError::Write(error.to_string())
+            }
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("wpctl exited with {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(PipewireError::Write(detail));
+    }
+    Ok(())
+}
+
+/// Why the graph could not be read or updated.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PipewireError {
     /// `pw-dump` is not on `PATH`: PipeWire is not installed here.
@@ -205,6 +230,8 @@ pub enum PipewireError {
     Run(String),
     /// The output was not the expected JSON.
     Parse(String),
+    /// Changing the PipeWire graph failed.
+    Write(String),
 }
 
 impl fmt::Display for PipewireError {
@@ -213,6 +240,7 @@ impl fmt::Display for PipewireError {
             Self::NotInstalled => formatter.write_str("PipeWire is not installed (no pw-dump)"),
             Self::Run(reason) => write!(formatter, "pw-dump failed: {reason}"),
             Self::Parse(reason) => write!(formatter, "could not parse pw-dump output: {reason}"),
+            Self::Write(reason) => write!(formatter, "PipeWire write failed: {reason}"),
         }
     }
 }
