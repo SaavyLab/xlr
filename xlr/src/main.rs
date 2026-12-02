@@ -355,6 +355,43 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         println!("{message}");
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Serve { listen } = cli.command {
+        let home = remote::home()?;
+        let identity = identity::Identity::load_or_create(&home)?;
+        let control_home = home.clone();
+        let configured_interface = cli.interface;
+        let discovery = Duration::from_millis(cli.discovery_ms);
+        let timeout = Duration::from_millis(cli.timeout_ms);
+        let resolve_options = move || -> Result<dante::Options, String> {
+            let interface = match configured_interface {
+                Some(interface) => interface,
+                None => network::default_interface().map_err(|error| error.to_string())?,
+            };
+            Ok(dante::Options {
+                interface,
+                discovery,
+                timeout,
+            })
+        };
+        remote::serve(
+            listen,
+            remote::Server {
+                home,
+                identity,
+                status: Box::new(move || {
+                    let config = config::Config::load()?;
+                    let options = resolve_options()?;
+                    serde_json::to_value(setup::read(&options, &config))
+                        .map_err(|error| error.to_string())
+                }),
+                control: Some(Box::new(move |request, actor| {
+                    let options = resolve_options()?;
+                    control::serve_control(&options, &control_home, request, actor)
+                })),
+            },
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = config::Config::load()?;
     let interface = match cli.interface {
         Some(interface) => interface,
@@ -426,28 +463,8 @@ fn run(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 ExitCode::SUCCESS
             })
         }
-        Command::Serve { listen } => {
-            let home = remote::home()?;
-            let identity = identity::Identity::load_or_create(&home)?;
-            let control_home = home.clone();
-            remote::serve(
-                listen,
-                remote::Server {
-                    home,
-                    identity,
-                    status: Box::new(move || {
-                        let config = config::Config::load()?;
-                        serde_json::to_value(setup::read(&options, &config))
-                            .map_err(|error| error.to_string())
-                    }),
-                    control: Some(Box::new(move |request, actor| {
-                        control::serve_control(&options, &control_home, request, actor)
-                    })),
-                },
-            )?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Focusrite(_)
+        Command::Serve { .. }
+        | Command::Focusrite(_)
         | Command::AgentGuide
         | Command::History { .. }
         | Command::Scenes

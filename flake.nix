@@ -77,8 +77,25 @@
         program = "${package}/bin/${name}";
         meta = { inherit description; };
       };
+      xlrPackage = pkgs.rustPlatform.buildRustPackage {
+        pname = "xlr";
+        version = "0.0.2";
+        src = ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+        cargoBuildFlags = [ "-p" "xlr" ];
+        doCheck = false;
+        meta = {
+          description = "An opinionated CLI for letting people and AI agents control a pro audio setup";
+          mainProgram = "xlr";
+        };
+      };
     in
     {
+      packages.${system} = {
+        xlr = xlrPackage;
+        default = xlrPackage;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           rustToolchain
